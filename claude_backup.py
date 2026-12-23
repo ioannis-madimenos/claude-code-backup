@@ -1,0 +1,927 @@
+#!/usr/bin/env python3
+"""Claude Code Backup: finds your Claude Code projects and backs them up to one
+.zip file that can be restored on another computer, even under a different user
+name or folder.
+
+This file does the work and needs only Python. Run it to open the window, which is
+in claude_backup_gui.py and needs PySide6 (pip install -r requirements.txt).
+"""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import stat
+import struct
+import sys
+import tempfile
+import time
+import zipfile
+from bisect import bisect_left
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path, PurePosixPath, PureWindowsPath
+
+APP = "Claude Code Backup"
+FORMAT = "claude-code-backup"
+VERSION = 1
+CHUNK = 1 << 20
+
+# Personal configuration under ~/.claude. Sign-in details (.credentials.json) are
+# never read, and plugins are left out because their records hold absolute paths.
+GLOBAL_ITEMS = ("CLAUDE.md", "settings.json", "keybindings.json", "skills", "commands",
+                "agents", "rules", "output-styles", "workflows", "themes",
+                "agent-memory", "plans")
+# Per-project entries of ~/.claude.json worth moving. Folder trust is not among them,
+# so Claude Code asks again on the new computer.
+PROJECT_KEYS = ("mcpServers", "allowedTools", "enabledMcpjsonServers",
+                "disabledMcpjsonServers", "mcpContextUris")
+CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+              ".nox", ".next", ".nuxt", ".turbo", ".parcel-cache", ".gradle"}
+STORED = {".zip", ".gz", ".xz", ".bz2", ".zst", ".7z", ".rar", ".jpg", ".jpeg", ".png",
+          ".gif", ".webp", ".avif", ".mp4", ".mkv", ".mov", ".webm", ".mp3", ".ogg",
+          ".m4a", ".flac", ".woff", ".woff2", ".whl", ".jar", ".apk", ".docx", ".xlsx"}
+KEEP_DAYS = 3650
+
+
+class BackupError(Exception):
+    """A problem to show to the person as it is."""
+
+
+class Cancelled(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------
+# Where Claude Code keeps things
+# --------------------------------------------------------------------------
+@dataclass
+class Places:
+    home: Path
+    claude: Path      # ~/.claude
+    config: Path      # ~/.claude.json
+
+    @classmethod
+    def find(cls) -> "Places":
+        home = Path.home()
+        custom = os.environ.get("CLAUDE_CONFIG_DIR")
+        if custom:
+            base = Path(custom).expanduser().absolute()
+            return cls(home, base, base / ".claude.json")
+        return cls(home, home / ".claude", home / ".claude.json")
+
+    @property
+    def projects(self) -> Path:
+        return self.claude / "projects"
+
+
+def slugify(path: str) -> str:
+    """The folder name Claude Code uses for a project path. It works on UTF-16 units,
+    and past 200 characters it cuts the name and adds a hash of the path."""
+    units = memoryview(path.encode("utf-16-le", "surrogatepass")).cast("H").tolist()
+    slug = "".join(chr(u) if u < 128 and chr(u).isalnum() else "-" for u in units)
+    if len(slug) <= 200:
+        return slug
+    h = 0
+    for u in units:
+        h = ((h << 5) - h + u) & 0xFFFFFFFF
+    n, digits = abs(h - (1 << 32) if h >> 31 else h), ""
+    while n:
+        n, r = divmod(n, 36)
+        digits = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + digits
+    return f"{slug[:200]}-{digits or '0'}"
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    real = Path(os.path.realpath(path))        # keep a linked settings file linked
+    fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=".ccb-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if real.exists():
+            shutil.copymode(real, tmp)
+        os.replace(tmp, real)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def claude_running(places: Places) -> bool:
+    """True if a Claude Code session is open. Only known on Linux and macOS."""
+    if os.name != "posix":
+        return False
+    for f in (places.claude / "sessions").glob("*.json"):
+        pid = read_json(f).get("pid") or (int(f.stem) if f.stem.isdigit() else 0)
+        try:
+            if isinstance(pid, int) and pid > 1:
+                os.kill(pid, 0)
+                return True
+        except PermissionError:
+            return True
+        except OSError:
+            pass
+    return False
+
+
+# --------------------------------------------------------------------------
+# Finding projects
+# --------------------------------------------------------------------------
+@dataclass
+class Session:
+    id: str
+    title: str
+    modified: float
+    size: int
+
+
+@dataclass
+class Project:
+    slug: str
+    path: str | None                    # None when no session says where it was
+    sessions: list[Session] = field(default_factory=list)
+    has_files: bool = False             # the folder is there and safe to copy whole
+    note: str = ""
+    bytes: int = 0                      # of the project folder, once measured
+    files: int = 0
+    # Only in a backup:
+    code_prefix: str = ""
+    settings: dict = field(default_factory=dict)
+
+    @property
+    def name(self) -> str:
+        if not self.path:
+            return self.slug
+        pure = PureWindowsPath if re.match(r"[A-Za-z]:|\\\\", self.path) else PurePosixPath
+        return pure(self.path).name or self.path
+
+    @property
+    def modified(self) -> float:
+        return max((s.modified for s in self.sessions), default=0.0)
+
+
+def _text(content) -> str:
+    if isinstance(content, list):
+        content = next((c.get("text", "") for c in content
+                        if isinstance(c, dict) and c.get("type") == "text"), "")
+    return content if isinstance(content, str) else ""
+
+
+def read_session(path: Path, slug: str) -> tuple[Session, str | None]:
+    """A session's title and the folder it ran in."""
+    named = generated = summary = prompt = ""
+    cwd = first_cwd = None
+    with open(path, "rb") as f:
+        for line in f:
+            head = line[:200]
+            title = b"-title" in head or b'"summary"' in head
+            if not (title or (cwd is None and b'"cwd"' in line)
+                    or (not prompt and b'"role":"user"' in line)):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            kind = d.get("type")
+            if kind == "custom-title":
+                named = d.get("customTitle") or named
+            elif kind == "ai-title":
+                generated = d.get("aiTitle") or generated
+            elif kind == "summary":
+                summary = d.get("summary") or summary
+            where = d.get("cwd")
+            if cwd is None and isinstance(where, str) and where:
+                first_cwd = first_cwd or where
+                if slugify(where) == slug:
+                    cwd = where
+            if (not prompt and kind == "user" and not d.get("isMeta")
+                    and isinstance(d.get("message"), dict)):
+                text = _text(d["message"].get("content")).strip()
+                if text and not text.startswith(("<", "Caveat:")):
+                    prompt = text
+    st = path.stat()
+    title = " ".join(str(named or generated or summary or prompt).split())[:160]
+    return (Session(path.stem, title or "Untitled session", st.st_mtime, st.st_size),
+            cwd or first_cwd)
+
+
+def _whole_folder_problem(path: str, places: Places) -> str:
+    """Why a project's folder should not be copied whole, or an empty string."""
+    real = os.path.realpath(path)
+    if not os.path.isdir(real):
+        return "Folder not found, sessions only"
+    home, base = os.path.realpath(places.home), os.path.realpath(places.claude)
+    if real == home:
+        return "Your home folder, sessions only"
+    if any(os.path.join(p, "").startswith(os.path.join(real, "")) for p in (home, base)):
+        return "Holds your whole home folder, sessions only"
+    if os.path.join(real, "").startswith(os.path.join(base, "")):
+        return "Claude Code's own folder, sessions only"
+    return ""
+
+
+def find_projects(places: Places) -> list[Project]:
+    """Every project Claude Code knows here, the most recently used first."""
+    listed = read_json(places.config).get("projects")
+    known = {slugify(p): p for p in listed} if isinstance(listed, dict) else {}
+    found: dict[str, Project] = {}
+    if places.projects.is_dir():
+        for folder in places.projects.iterdir():
+            if not folder.is_dir():
+                continue
+            slug, sessions, cwds = folder.name, [], []
+            for f in folder.glob("*.jsonl"):
+                if f.name.startswith("agent-") or ".orphaned-" in f.name:
+                    continue
+                try:
+                    session, cwd = read_session(f, slug)
+                except OSError:
+                    continue
+                sessions.append(session)
+                cwds.append(cwd)
+            exact = [c for c in cwds if c and slugify(c) == slug]
+            path = next(iter(exact), None) or known.get(slug) or next(filter(None, cwds), None)
+            if not sessions and not path:
+                if not (folder / "memory").is_dir():
+                    continue
+            sessions.sort(key=lambda s: -s.modified)
+            found[slug] = Project(slug, path, sessions)
+    for slug, path in known.items():
+        if slug not in found and os.path.isdir(path) and not _whole_folder_problem(path, places):
+            found[slug] = Project(slug, path)
+    for p in found.values():
+        p.note = (_whole_folder_problem(p.path, places) if p.path
+                  else "Folder unknown, sessions only")
+        p.has_files = not p.note
+    return sorted(found.values(), key=lambda p: (-p.modified, p.name.lower()))
+
+
+# --------------------------------------------------------------------------
+# Walking folders
+# --------------------------------------------------------------------------
+@dataclass
+class Item:
+    source: Path | None
+    name: str                 # inside the archive
+    size: int = 0
+    mtime: float = 0.0
+    mode: int = 0o644
+    link: str | None = None
+    folder: bool = False
+    data: bytes | None = None
+
+
+def is_recreatable(entry: os.DirEntry | Path, parent: str) -> bool:
+    """Folders that a tool builds again, such as node_modules."""
+    name, path = entry.name, str(getattr(entry, "path", entry))
+    if name in CACHE_DIRS:
+        return True
+    if name == "node_modules":
+        return os.path.exists(os.path.join(parent, "package.json"))
+    if name == "target":
+        return os.path.exists(os.path.join(parent, "Cargo.toml"))
+    return os.path.exists(os.path.join(path, "pyvenv.cfg"))
+
+
+def walk(root: Path, prefix: str, *, skip_recreatable=False, follow=False,
+         warnings: list[str] | None = None, ignore=(), seen_dirs: set | None = None,
+         cancelled=lambda: False):
+    """Yields an Item for everything under root. Links stay links unless follow."""
+    warnings = warnings if warnings is not None else []
+    stack = [(str(root), prefix, (os.path.realpath(root),))]
+    while stack:
+        if cancelled():
+            raise Cancelled
+        folder, inside, trail = stack.pop()
+        if seen_dirs is not None:
+            seen_dirs.add(os.path.realpath(folder))
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+            st = os.stat(folder)
+        except OSError as e:
+            warnings.append(f"{folder}: {e.strerror}")
+            continue
+        yield Item(None, inside + "/", 0, st.st_mtime, stat.S_IMODE(st.st_mode), folder=True)
+        for e in entries:
+            name = f"{inside}/{e.name}"
+            try:
+                name.encode("utf-8")
+                if e.is_symlink() and not follow:
+                    yield Item(None, name, 0, e.stat(follow_symlinks=False).st_mtime,
+                               0o777, link=os.readlink(e.path))
+                elif e.is_dir():
+                    real = os.path.realpath(e.path)
+                    if (skip_recreatable and is_recreatable(e, folder)) or real in trail \
+                            or e.name == ".trash" and follow:
+                        continue
+                    stack.append((e.path, name, trail + (real,)))
+                elif e.is_file():
+                    if os.path.abspath(e.path) in ignore:
+                        continue
+                    s = e.stat()
+                    yield Item(Path(e.path), name, s.st_size, s.st_mtime, stat.S_IMODE(s.st_mode))
+                elif not e.is_symlink():
+                    warnings.append(f"{e.path}: not a regular file, skipped")
+                else:
+                    warnings.append(f"{e.path}: broken link, skipped")
+            except UnicodeError:
+                warnings.append(f"{e.path!a}: unreadable name, skipped")
+            except OSError as err:
+                warnings.append(f"{e.path}: {err.strerror}")
+
+
+def measure(project: Project, skip_recreatable: bool, cancelled=lambda: False) -> None:
+    size = files = 0
+    if project.has_files:
+        for i in walk(Path(project.path), "", skip_recreatable=skip_recreatable,
+                      cancelled=cancelled):
+            size, files = size + i.size, files + (not i.folder)
+    project.bytes, project.files = size, files
+
+
+# --------------------------------------------------------------------------
+# Backing up
+# --------------------------------------------------------------------------
+@dataclass
+class Result:
+    path: Path | None = None
+    files: int = 0
+    bytes: int = 0
+    archive_bytes: int = 0
+    kept: int = 0
+    replaced: int = 0
+    same: int = 0
+    replaced_dir: Path | None = None
+    warnings: list[str] = field(default_factory=list)
+    restored: list[tuple[str, str]] = field(default_factory=list)   # name, folder
+    same_disk: bool = False
+
+
+def _zipinfo(item: Item) -> zipfile.ZipInfo:
+    local = time.localtime(max(item.mtime, 315619200))
+    z = zipfile.ZipInfo(item.name, (min(local.tm_year, 2107),) + tuple(local[1:6]))
+    # Zip times are local and rounded to 2 seconds; this standard field holds UTC.
+    stamp = max(-2**31, min(int(item.mtime), 2**31 - 1))
+    z.extra = struct.pack("<HHBl", 0x5455, 5, 1, stamp)
+    z.create_system = 3
+    kind = (stat.S_IFLNK if item.link is not None else
+            stat.S_IFDIR if item.folder else stat.S_IFREG)
+    z.external_attr = (kind | item.mode) << 16 | (0x10 if item.folder else 0)
+    z.compress_type = (zipfile.ZIP_STORED if item.folder or
+                       os.path.splitext(item.name)[1].lower() in STORED
+                       else zipfile.ZIP_DEFLATED)
+    return z
+
+
+def _mtime(z: zipfile.ZipInfo) -> float:
+    extra = z.extra
+    while len(extra) >= 4:
+        kind, n = struct.unpack_from("<HH", extra)
+        if kind == 0x5455 and n >= 5 and extra[4] & 1:
+            return float(struct.unpack_from("<l", extra, 5)[0])
+        extra = extra[4 + n:]
+    return time.mktime(tuple(z.date_time) + (0, 0, -1))
+
+
+def history_lines(places: Places, wanted) -> list[bytes]:
+    """Lines of the typed-prompt history whose record satisfies wanted."""
+    out = []
+    try:
+        with open(places.claude / "history.jsonl", "rb") as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and wanted(d):
+                    out.append(line.rstrip(b"\r\n") + b"\n")
+    except OSError:
+        pass
+    return out
+
+
+def default_name() -> str:
+    return f"claude-code-{datetime.now():%Y-%m-%d-%H%M%S}.zip"
+
+
+def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
+            skip_recreatable=True, settings=True, progress=lambda done, total, what: None,
+            cancelled=lambda: False) -> Result:
+    """Writes one .zip. It gets its final name only after every file was read back
+    and checked, so an unfinished backup never looks like a finished one."""
+    dest = Path(dest).absolute()
+    part = dest.with_name(dest.name + ".part")
+    res = Result(path=dest)
+    config = read_json(places.config)
+    entries = config.get("projects") if isinstance(config.get("projects"), dict) else {}
+    ignore = {str(dest), str(part)}
+    items: list[Item] = []
+    records, seen = [], {}
+
+    def add(root: Path, prefix: str, **kw):
+        before = len(items)
+        items.extend(walk(root, prefix, warnings=res.warnings, ignore=ignore,
+                          cancelled=cancelled, **kw))
+        return items[before:]
+
+    progress(0, 0, "Looking through the files")
+    # Shorter paths first, so a project inside another one is not stored twice.
+    for p in sorted(projects, key=lambda p: len(p.path or "")):
+        folder = places.projects / p.slug
+        if folder.is_dir():
+            add(folder, f"claude/projects/{p.slug}")
+        for s in p.sessions:
+            for kind in ("file-history", "tasks"):
+                extra = places.claude / kind / s.id
+                if extra.is_dir():
+                    add(extra, f"claude/{kind}/{s.id}")
+        ids = {s.id for s in p.sessions}
+        lines = history_lines(places, lambda d: d.get("sessionId") in ids
+                              or (p.path and d.get("project") == p.path))
+        if lines:
+            data = b"".join(lines)
+            items.append(Item(None, f"history/{p.slug}.jsonl", len(data), time.time(),
+                              0o600, data=data))
+        prefix, size, files = "", 0, 0
+        if code and p.has_files:
+            real = os.path.realpath(p.path)
+            for root, (root_prefix, dirs) in seen.items():
+                if real in dirs:
+                    prefix = root_prefix + "/" + Path(os.path.relpath(real, root)).as_posix()
+                    prefix = prefix.removesuffix("/.")
+                    mine = [i for i in items if i.name.startswith(prefix + "/")]
+                    break
+            else:
+                prefix, dirs = f"code/{p.slug}", set()
+                mine = add(Path(real), prefix, skip_recreatable=skip_recreatable,
+                           seen_dirs=dirs)
+                seen[real] = (prefix, dirs)
+            size, files = sum(i.size for i in mine), sum(not i.folder for i in mine)
+        entry = entries.get(p.path) if p.path else None
+        entry = entry if isinstance(entry, dict) else {}
+        records.append(dict(
+            slug=p.slug, path=p.path, code=prefix, bytes=size, files=files,
+            settings={k: entry[k] for k in PROJECT_KEYS if entry.get(k)},
+            sessions=[vars(s) for s in p.sessions]))
+    servers = {}
+    if settings:
+        for name in GLOBAL_ITEMS:
+            src = places.claude / name
+            if src.is_dir():
+                add(src, f"global/{name}", follow=True)
+            elif src.is_file():
+                s = src.stat()
+                items.append(Item(src, f"global/{name}", s.st_size, s.st_mtime,
+                                  stat.S_IMODE(s.st_mode)))
+        servers = config.get("mcpServers") or {}
+
+    manifest = dict(format=FORMAT, version=VERSION, created=time.time(),
+                    host=socket.gethostname(), system=platform.system(),
+                    home=str(places.home), projects=records, settings=settings,
+                    mcpServers=servers)
+    data = json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8", "replace")
+    items.append(Item(None, "manifest.json", len(data), time.time(), 0o600, data=data))
+
+    total = sum(i.size for i in items) * 2 or 1       # written, then read back
+    done = 0
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(part, os.O_CREAT | os.O_TRUNC | os.O_RDWR | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "w+b") as raw, \
+                zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            for i in items:
+                if cancelled():
+                    raise Cancelled
+                info = _zipinfo(i)
+                if i.folder:
+                    z.writestr(info, b"")
+                    continue
+                if i.source is None:
+                    z.writestr(info, i.data if i.link is None else
+                               i.link.encode("utf-8", "surrogateescape"))
+                    done += i.size
+                    res.files += 1
+                    continue
+                try:
+                    src = open(i.source, "rb")
+                except OSError as e:
+                    res.warnings.append(f"{i.source}: {e.strerror}")
+                    done += i.size
+                    continue
+                with src, z.open(info, "w", force_zip64=i.size > 1 << 30) as out:
+                    while True:
+                        try:
+                            block = src.read(CHUNK)
+                        except OSError as e:
+                            res.warnings.append(f"{i.source}: only partly saved, {e.strerror}")
+                            break
+                        if not block:
+                            break
+                        if cancelled():
+                            raise Cancelled
+                        out.write(block)
+                        done += len(block)
+                        res.bytes += len(block)
+                        progress(min(done, total), total, i.name)
+                res.files += 1
+        done = total // 2
+        with zipfile.ZipFile(part) as z:
+            for info in z.infolist():
+                with z.open(info) as f:              # raises if the checksum is wrong
+                    while block := f.read(CHUNK):
+                        if cancelled():
+                            raise Cancelled
+                        done += len(block)
+                        progress(min(done, total), total, "Checking the backup")
+        os.replace(part, dest)
+    except BaseException as e:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if isinstance(e, zipfile.BadZipFile):
+            raise BackupError("The backup did not read back correctly, so it was not kept. "
+                              "The drive may be failing. Try another one.") from e
+        if isinstance(e, OSError):
+            raise BackupError(_disk_problem(e, dest.parent)) from e
+        raise
+    res.archive_bytes = dest.stat().st_size
+    res.same_disk = os.stat(dest).st_dev == os.stat(places.home).st_dev
+    return res
+
+
+def _disk_problem(e: OSError, folder: Path) -> str:
+    if e.errno == errno.ENOSPC:
+        return f"There is not enough free space in {folder}."
+    if e.errno == errno.EFBIG:
+        return ("This drive cannot hold files over 4 GB (it is FAT32). "
+                "Format it as exFAT, or save somewhere else.")
+    if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        return f"You cannot save in {folder}. Choose another folder."
+    return f"Could not write to {folder}: {e.strerror or e}"
+
+
+# --------------------------------------------------------------------------
+# Restoring
+# --------------------------------------------------------------------------
+@dataclass
+class Backup:
+    file: Path
+    created: float
+    host: str
+    system: str
+    home: str
+    projects: list[Project]
+    has_settings: bool
+    servers: dict
+
+
+def open_backup(file: Path) -> Backup:
+    try:
+        with zipfile.ZipFile(file) as z:
+            m = json.loads(z.read("manifest.json"))
+        if m.get("format") != FORMAT:
+            raise KeyError
+        if m["version"] > VERSION:
+            raise BackupError("This backup was made by a newer version of this program.")
+        projects = []
+        for r in m["projects"]:
+            slug = r["slug"]
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", slug) or slug.startswith(".."):
+                raise KeyError
+            projects.append(Project(
+                slug, r["path"], [Session(**s) for s in r["sessions"]],
+                has_files=bool(r["code"]), bytes=r["bytes"], files=r["files"],
+                code_prefix=r["code"], settings=r["settings"]))
+        projects.sort(key=lambda p: (-p.modified, p.name.lower()))
+        return Backup(Path(file), m["created"], m["host"], m["system"], m["home"],
+                      projects, bool(m["settings"]), m.get("mcpServers") or {})
+    except OSError as e:
+        raise BackupError(f"Could not open {file}: {e.strerror or e}") from e
+    except (KeyError, TypeError, ValueError, AttributeError, zipfile.BadZipFile) as e:
+        raise BackupError(f"{Path(file).name} is not a backup made by this program, "
+                          "or it is damaged.") from e
+
+
+def suggest_target(backup: Backup, project: Project, places: Places) -> str:
+    """Where a project goes here: the same place under this computer's home folder."""
+    if not project.path:
+        return ""
+    old_windows, new_windows = backup.system == "Windows", os.name == "nt"
+    pure = PureWindowsPath if old_windows else PurePosixPath
+    path = pure(project.path)
+    try:
+        return str(places.home.joinpath(*path.relative_to(pure(backup.home)).parts))
+    except ValueError:
+        return project.path if old_windows == new_windows else str(places.home / path.name)
+
+
+def _safe_join(root: Path, relative: str) -> Path:
+    parts = relative.split("/")
+    if any(p in ("", ".", "..") or "\0" in p for p in parts) or \
+            (os.name == "nt" and any(re.search(r'[\\:*?"<>|]', p) for p in parts)):
+        raise BackupError(f"cannot be saved under this name: {relative}")
+    return root.joinpath(*parts)
+
+
+def _json_inner(text: str) -> bytes:
+    return json.dumps(text, ensure_ascii=False)[1:-1].encode("utf-8", "surrogatepass")
+
+
+def _path_rewriter(old: str | None, new: str):
+    """Changes the recorded working folder in a transcript line, and nothing else."""
+    if not old or old == new:
+        return None
+    old_sep = "\\" if re.match(r"[A-Za-z]:|\\\\", old) else "/"
+    pattern = re.compile(rb'("cwd"\s*:\s*")' + re.escape(_json_inner(old))
+                         + rb'((?:' + re.escape(_json_inner(old_sep)) + rb'[^"]*)?")')
+    a, b = _json_inner(old_sep), _json_inner(os.sep)
+    inner = _json_inner(new)
+    return lambda line: pattern.sub(
+        lambda m: m[1] + inner + (m[2] if a == b else m[2].replace(a, b)), line)
+
+
+def old_sessions(projects: list[Project], places: Places) -> int:
+    """How many of these sessions Claude Code would soon delete here for their age."""
+    days = read_json(places.claude / "settings.json").get("cleanupPeriodDays", 30)
+    days = days if isinstance(days, (int, float)) and days > 0 else 30
+    limit = time.time() - days * 86400
+    return sum(s.modified < limit for p in projects for s in p.sessions)
+
+
+def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=True,
+            settings=True, replace=False, keep_old_sessions=True,
+            progress=lambda done, total, what: None, cancelled=lambda: False) -> Result:
+    """Restores the projects in targets (slug to folder on this computer). Files that
+    are already here stay, or with replace are first moved to a folder of their own."""
+    res = Result()
+    stamp = f"{datetime.now():%Y-%m-%d-%H%M%S}"
+    aside = places.home / "Claude Code replaced files" / stamp
+    chosen = [p for p in backup.projects if p.slug in targets]
+    new_slugs = {}
+    for p in chosen:
+        target = targets[p.slug]
+        if p.path and not os.path.isabs(target):
+            raise BackupError(f"Choose a full folder path for {p.name}.")
+        # Claude Code names the folder after the real path, with links resolved.
+        new_slugs[p.slug] = p.slug if not target or target == p.path == os.path.realpath(target) \
+            else slugify(os.path.realpath(target))
+
+    with zipfile.ZipFile(backup.file) as z:
+        plan = []           # (zip entry, root folder, relative name, line rewriter)
+        infos = sorted(z.infolist(), key=lambda i: i.filename)
+        names = [i.filename for i in infos]
+
+        def take(prefix, root, rewrite=None):
+            at = bisect_left(names, prefix)
+            while at < len(names) and names[at].startswith(prefix):
+                if names[at] == prefix:
+                    roots.append(root)
+                else:
+                    plan.append((infos[at], root, names[at][len(prefix):], rewrite))
+                at += 1
+
+        roots: list[Path] = []
+        for p in chosen:
+            target = os.path.realpath(targets[p.slug]) if targets[p.slug] else ""
+            rewrite = _path_rewriter(p.path, target) if target else None
+            take(f"claude/projects/{p.slug}/", places.projects / new_slugs[p.slug], rewrite)
+            for s in p.sessions:
+                for kind in ("file-history", "tasks"):
+                    if re.fullmatch(r"[A-Za-z0-9_-]+", s.id):
+                        take(f"claude/{kind}/{s.id}/", places.claude / kind / s.id)
+            if code and p.code_prefix and target:
+                take(p.code_prefix + "/", Path(target))
+        if settings and backup.has_settings:
+            take("global/", places.claude)
+
+        total = sum(i.file_size for i, *_ in plan) or 1
+        spot = places.home
+        for t in filter(None, targets.values()):
+            spot = Path(t)
+            while not spot.exists() and spot != spot.parent:
+                spot = spot.parent
+            break
+        if shutil.disk_usage(spot).free < total:
+            raise BackupError(f"Restoring needs {human(total)} and there is not that much "
+                              f"free space in {spot}.")
+
+        done, links, folders = 0, [], []
+        for r in roots:
+            try:
+                r.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise BackupError(f"Could not create {r}: {e.strerror}") from e
+        for info, root, relative, rewrite in plan:
+            if cancelled():
+                raise Cancelled
+            progress(done, total, info.filename)
+            try:
+                target = _safe_join(root, relative.rstrip("/"))
+                mode = info.external_attr >> 16
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    folders.append((target, _mtime(info)))
+                    continue
+                if stat.S_ISLNK(mode):
+                    links.append((target, z.read(info).decode("utf-8", "surrogateescape")))
+                    continue
+                if not relative.endswith(".jsonl"):
+                    rewrite = None
+                mtime = _mtime(info)
+                if os.path.lexists(target):
+                    st = os.lstat(target)
+                    if stat.S_ISREG(st.st_mode) and abs(st.st_mtime - mtime) < 2 and \
+                            (rewrite or st.st_size == info.file_size):
+                        res.same += 1
+                        done += info.file_size
+                        continue
+                    if not replace:
+                        res.kept += 1
+                        done += info.file_size
+                        continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".ccb-")
+                try:
+                    with os.fdopen(fd, "wb") as out, z.open(info) as src:
+                        for block in (map(rewrite, src) if rewrite
+                                      else iter(lambda: src.read(CHUNK), b"")):
+                            if cancelled():
+                                raise Cancelled
+                            out.write(block)
+                            done += len(block)
+                            res.bytes += len(block)
+                            progress(min(done, total), total, info.filename)
+                    if os.name == "posix":
+                        os.chmod(tmp, stat.S_IMODE(mode) & 0o777)
+                    os.utime(tmp, (mtime, mtime))
+                    if os.path.lexists(target):
+                        away = aside.joinpath(*target.absolute().parts[1:])
+                        away.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(target, away)
+                        res.replaced += 1
+                        res.replaced_dir = aside
+                    os.replace(tmp, target)
+                except BaseException:
+                    Path(tmp).unlink(missing_ok=True)
+                    raise
+                res.files += 1
+            except zipfile.BadZipFile:
+                res.warnings.append(f"{info.filename}: damaged in the backup, skipped")
+            except (OSError, BackupError) as e:
+                if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                    raise BackupError("The disk filled up. What was restored so far is "
+                                      "complete; free some space and restore again.") from e
+                res.warnings.append(f"{info.filename}: {getattr(e, 'strerror', None) or e}")
+        # Links go last, so nothing is ever written through one.
+        for target, where in links:
+            try:
+                if not os.path.lexists(target):
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(where, target)
+                    res.files += 1
+            except OSError as e:
+                res.warnings.append(f"{target}: link not created, {e.strerror}")
+
+        for target, mtime in reversed(folders):
+            try:
+                os.utime(target, (mtime, mtime))
+            except OSError:
+                pass
+        for p in chosen:
+            _merge_history(places, z, p, targets[p.slug], res)
+    _merge_config(places, backup, chosen, targets, settings, res)
+    if keep_old_sessions:
+        _keep_sessions(places, res)
+    res.restored = [(p.name, os.path.realpath(targets[p.slug]) if targets[p.slug] else "")
+                    for p in chosen]
+    return res
+
+
+def _merge_history(places, z, p, target, res):
+    try:
+        lines = z.read(f"history/{p.slug}.jsonl").splitlines()
+    except KeyError:
+        return
+    except zipfile.BadZipFile:
+        res.warnings.append(f"Typed-prompt history of {p.name}: damaged in the backup, skipped")
+        return
+    file = places.claude / "history.jsonl"
+    try:
+        have = file.read_bytes().splitlines() if file.exists() else []
+        key = lambda d: (d.get("timestamp"), d.get("display"))
+
+        def load(line):
+            try:
+                d = json.loads(line)
+                return d if isinstance(d, dict) else {}
+            except ValueError:
+                return {}
+
+        rows = [(load(line), line) for line in have]
+        known = {key(d) for d, _ in rows}
+        fresh = []
+        for line in lines:
+            d = load(line)
+            if not d or key(d) in known:
+                continue
+            if target and d.get("project") == p.path:
+                d["project"] = os.path.realpath(target)
+                line = json.dumps(d, ensure_ascii=False,
+                                  separators=(",", ":")).encode("utf-8", "surrogatepass")
+            fresh.append((d, line))
+        if fresh:
+            when = lambda r: r[0].get("timestamp") if isinstance(
+                r[0].get("timestamp"), (int, float)) else 0
+            write_atomic(file, b"\n".join(line for _, line in sorted(rows + fresh, key=when)) + b"\n")
+    except OSError as e:
+        res.warnings.append(f"{file}: {e.strerror}")
+
+
+def _load_for_edit(file: Path, res: Result) -> dict | None:
+    """The file's contents, {} if it does not exist, None if it must be left alone."""
+    if not file.exists():
+        return {}
+    try:
+        data = json.loads(file.read_text("utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    res.warnings.append(f"{file}: could not be read, so it was not changed")
+    return None
+
+
+def _merge_config(places, backup, chosen, targets, settings, res):
+    """Adds what is missing from ~/.claude.json. What is already there wins."""
+    adding = {os.path.realpath(targets[p.slug]): p.settings for p in chosen
+              if p.settings and targets[p.slug]}
+    servers = backup.servers if settings else {}
+    if not adding and not servers:
+        return
+    data = _load_for_edit(places.config, res)
+    if data is None:
+        return
+    before = json.dumps(data)
+    if servers:
+        data["mcpServers"] = {**servers, **(data.get("mcpServers") or {})}
+    for path, values in adding.items():
+        entry = data.setdefault("projects", {}).setdefault(path, {})
+        for k, v in values.items():
+            if not entry.get(k):
+                entry[k] = v
+    if json.dumps(data) != before:
+        try:
+            write_atomic(places.config, json.dumps(data, ensure_ascii=False, indent=2)
+                         .encode("utf-8", "surrogatepass"))
+        except OSError as e:
+            res.warnings.append(f"{places.config}: {e.strerror}")
+
+
+def _keep_sessions(places, res):
+    file = places.claude / "settings.json"
+    data = _load_for_edit(file, res)
+    if data is None:
+        return
+    now = data.get("cleanupPeriodDays", 30)
+    if not isinstance(now, (int, float)) or now < KEEP_DAYS:
+        data["cleanupPeriodDays"] = KEEP_DAYS
+        try:
+            write_atomic(file, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
+        except OSError as e:
+            res.warnings.append(f"{file}: {e.strerror}")
+
+
+def human(n: float) -> str:
+    if n < 1000:
+        return f"{int(n)} bytes"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1000
+        if n < 999.95 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "KB" else f"{n:.1f} {unit}"
+    return ""
+
+
+if __name__ == "__main__":
+    try:
+        import claude_backup_gui
+    except ModuleNotFoundError as e:
+        if (e.name or "").split(".")[0] != "PySide6":
+            raise
+        sys.exit("The window needs PySide6. Install it with:\n"
+                 f"    {sys.executable} -m pip install -r requirements.txt")
+    sys.exit(claude_backup_gui.main())
