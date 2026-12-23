@@ -20,6 +20,7 @@ import struct
 import sys
 import tempfile
 import time
+import unicodedata
 import zipfile
 from bisect import bisect_left
 from dataclasses import dataclass, field
@@ -45,7 +46,9 @@ CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".to
 STORED = {".zip", ".gz", ".xz", ".bz2", ".zst", ".7z", ".rar", ".jpg", ".jpeg", ".png",
           ".gif", ".webp", ".avif", ".mp4", ".mkv", ".mov", ".webm", ".mp3", ".ogg",
           ".m4a", ".flac", ".woff", ".woff2", ".whl", ".jar", ".apk", ".docx", ".xlsx"}
+JUNK = {".DS_Store", "Thumbs.db"}
 KEEP_DAYS = 3650
+WINDOWS = os.name == "nt"
 
 
 class BackupError(Exception):
@@ -54,6 +57,63 @@ class BackupError(Exception):
 
 class Cancelled(Exception):
     pass
+
+
+# --------------------------------------------------------------------------
+# Paths of any system
+# --------------------------------------------------------------------------
+def is_windows_path(path: str) -> bool:
+    return bool(re.match(r"[A-Za-z]:|\\\\", path))
+
+
+def pure(path: str) -> PurePosixPath | PureWindowsPath:
+    return PureWindowsPath(path) if is_windows_path(path) else PurePosixPath(path)
+
+
+def path_key(path: str) -> str:
+    """The same for every spelling of a Windows path: c:/Work and C:\\work."""
+    if is_windows_path(path):
+        return path.replace("/", "\\").rstrip("\\").lower()
+    return path.rstrip("/") or "/"
+
+
+def same_path(a: str | None, b: str | None) -> bool:
+    return bool(a and b) and path_key(a) == path_key(b)
+
+
+def inside(path: str, folder: str) -> bool:
+    """True if path is folder or somewhere below it."""
+    path, folder = os.path.normcase(path), os.path.normcase(folder)
+    return os.path.join(path, "").startswith(os.path.join(folder, ""))
+
+
+def long_path(path: str | Path) -> str:
+    """Lets Windows go past its limit of 260 characters."""
+    path = os.path.abspath(path)
+    if not WINDOWS or path.startswith("\\\\?\\"):
+        return path
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def plain(path: str | Path) -> str:
+    """The reverse of long_path, for showing and comparing."""
+    path = str(path)
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + path[8:]
+    return path[4:] if path.startswith("\\\\?\\") else path
+
+
+def bad_on_windows(name: str) -> bool:
+    return bool(re.search(r'[\x00-\x1f<>:"/\\|?*]|[. ]$', name) or re.fullmatch(
+        r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?", name, re.I))
+
+
+def usable_name(name: str) -> str:
+    """A folder name that also works on Windows."""
+    if not WINDOWS or not bad_on_windows(name):
+        return name
+    name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name).rstrip(". ") or "_"
+    return "_" + name if bad_on_windows(name) else name
 
 
 # --------------------------------------------------------------------------
@@ -67,12 +127,15 @@ class Places:
 
     @classmethod
     def find(cls) -> "Places":
-        home = Path.home()
         custom = os.environ.get("CLAUDE_CONFIG_DIR")
-        if custom:
-            base = Path(custom).expanduser().absolute()
-            return cls(home, base, base / ".claude.json")
-        return cls(home, home / ".claude", home / ".claude.json")
+        return cls.at(Path(custom).expanduser()) if custom else cls.at(Path.home() / ".claude")
+
+    @classmethod
+    def at(cls, base: Path) -> "Places":
+        """For a Claude Code folder that may not be the usual one."""
+        home, base = Path.home(), base.absolute()
+        usual = same_path(str(base), str(home / ".claude"))
+        return cls(home, base, home / ".claude.json" if usual else base / ".claude.json")
 
     @property
     def projects(self) -> Path:
@@ -120,20 +183,37 @@ def write_atomic(path: Path, data: bytes) -> None:
 
 
 def claude_running(places: Places) -> bool:
-    """True if a Claude Code session is open. Only known on Linux and macOS."""
-    if os.name != "posix":
-        return False
+    """True if a Claude Code session is open."""
     for f in (places.claude / "sessions").glob("*.json"):
         pid = read_json(f).get("pid") or (int(f.stem) if f.stem.isdigit() else 0)
-        try:
-            if isinstance(pid, int) and pid > 1:
-                os.kill(pid, 0)
-                return True
-        except PermissionError:
+        if isinstance(pid, int) and pid > 1 and _alive(pid):
             return True
-        except OSError:
-            pass
     return False
+
+
+def _alive(pid: int) -> bool:
+    if WINDOWS:                       # os.kill would end the process here
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k.CloseHandle.argtypes = (wintypes.HANDLE,)
+        handle = k.OpenProcess(0x1000, False, pid)        # may only ask about it
+        if not handle:
+            return ctypes.get_last_error() == 5           # exists, but is not ours
+        code = wintypes.DWORD()
+        k.GetExitCodeProcess(handle, ctypes.byref(code))
+        k.CloseHandle(handle)
+        return code.value == 259                          # still running
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -164,7 +244,6 @@ class Project:
     def name(self) -> str:
         if not self.path:
             return self.slug
-        pure = PureWindowsPath if re.match(r"[A-Za-z]:|\\\\", self.path) else PurePosixPath
         return pure(self.path).name or self.path
 
     @property
@@ -222,14 +301,16 @@ def read_session(path: Path, slug: str) -> tuple[Session, str | None]:
 def _whole_folder_problem(path: str, places: Places) -> str:
     """Why a project's folder should not be copied whole, or an empty string."""
     real = os.path.realpath(path)
-    if not os.path.isdir(real):
+    if is_windows_path(path) != WINDOWS or not os.path.isdir(real):
         return "Folder not found, sessions only"
+    if os.path.dirname(real) == real:
+        return "A whole drive, sessions only"
     home, base = os.path.realpath(places.home), os.path.realpath(places.claude)
-    if real == home:
+    if os.path.normcase(real) == os.path.normcase(home):
         return "Your home folder, sessions only"
-    if any(os.path.join(p, "").startswith(os.path.join(real, "")) for p in (home, base)):
+    if inside(home, real) or inside(base, real):
         return "Holds your whole home folder, sessions only"
-    if os.path.join(real, "").startswith(os.path.join(base, "")):
+    if inside(real, base):
         return "Claude Code's own folder, sessions only"
     return ""
 
@@ -237,7 +318,9 @@ def _whole_folder_problem(path: str, places: Places) -> str:
 def find_projects(places: Places) -> list[Project]:
     """Every project Claude Code knows here, the most recently used first."""
     listed = read_json(places.config).get("projects")
-    known = {slugify(p): p for p in listed} if isinstance(listed, dict) else {}
+    # On Windows this file spells paths with forward slashes.
+    known = {slugify(p): os.path.normpath(p) if WINDOWS else p
+             for p in listed} if isinstance(listed, dict) else {}
     found: dict[str, Project] = {}
     if places.projects.is_dir():
         for folder in places.projects.iterdir():
@@ -302,27 +385,31 @@ def walk(root: Path, prefix: str, *, skip_recreatable=False, follow=False,
          cancelled=lambda: False):
     """Yields an Item for everything under root. Links stay links unless follow."""
     warnings = warnings if warnings is not None else []
-    stack = [(str(root), prefix, (os.path.realpath(root),))]
+    stack = [(long_path(root), prefix, (os.path.realpath(root),))]
     while stack:
         if cancelled():
             raise Cancelled
-        folder, inside, trail = stack.pop()
+        folder, within, trail = stack.pop()
         if seen_dirs is not None:
-            seen_dirs.add(os.path.realpath(folder))
+            seen_dirs.add(os.path.normcase(plain(os.path.realpath(folder))))
         try:
             entries = sorted(os.scandir(folder), key=lambda e: e.name)
             st = os.stat(folder)
         except OSError as e:
-            warnings.append(f"{folder}: {e.strerror}")
+            warnings.append(f"{plain(folder)}: {e.strerror}")
             continue
-        yield Item(None, inside + "/", 0, st.st_mtime, stat.S_IMODE(st.st_mode), folder=True)
+        yield Item(None, within + "/", 0, st.st_mtime, stat.S_IMODE(st.st_mode), folder=True)
         for e in entries:
-            name = f"{inside}/{e.name}"
+            # macOS may spell accents as separate characters, which other systems keep.
+            own = unicodedata.normalize("NFC", e.name) if sys.platform == "darwin" else e.name
+            name, shown = f"{within}/{own}", plain(e.path)
+            if skip_recreatable and e.name in JUNK:
+                continue
             try:
                 name.encode("utf-8")
                 if e.is_symlink() and not follow:
                     yield Item(None, name, 0, e.stat(follow_symlinks=False).st_mtime,
-                               0o777, link=os.readlink(e.path))
+                               0o777, link=plain(os.readlink(e.path)))
                 elif e.is_dir():
                     real = os.path.realpath(e.path)
                     if (skip_recreatable and is_recreatable(e, folder)) or real in trail \
@@ -330,18 +417,18 @@ def walk(root: Path, prefix: str, *, skip_recreatable=False, follow=False,
                         continue
                     stack.append((e.path, name, trail + (real,)))
                 elif e.is_file():
-                    if os.path.abspath(e.path) in ignore:
+                    if os.path.normcase(shown) in ignore:
                         continue
                     s = e.stat()
                     yield Item(Path(e.path), name, s.st_size, s.st_mtime, stat.S_IMODE(s.st_mode))
                 elif not e.is_symlink():
-                    warnings.append(f"{e.path}: not a regular file, skipped")
+                    warnings.append(f"{shown}: not a regular file, skipped")
                 else:
-                    warnings.append(f"{e.path}: broken link, skipped")
+                    warnings.append(f"{shown}: broken link, skipped")
             except UnicodeError:
-                warnings.append(f"{e.path!a}: unreadable name, skipped")
+                warnings.append(f"{shown!a}: unreadable name, skipped")
             except OSError as err:
-                warnings.append(f"{e.path}: {err.strerror}")
+                warnings.append(f"{shown}: {err.strerror}")
 
 
 def measure(project: Project, skip_recreatable: bool, cancelled=lambda: False) -> None:
@@ -428,7 +515,8 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
     res = Result(path=dest)
     config = read_json(places.config)
     entries = config.get("projects") if isinstance(config.get("projects"), dict) else {}
-    ignore = {str(dest), str(part)}
+    entries = {path_key(k): v for k, v in entries.items()}
+    ignore = {os.path.normcase(dest), os.path.normcase(part)}
     items: list[Item] = []
     records, seen = [], {}
 
@@ -451,7 +539,7 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
                     add(extra, f"claude/{kind}/{s.id}")
         ids = {s.id for s in p.sessions}
         lines = history_lines(places, lambda d: d.get("sessionId") in ids
-                              or (p.path and d.get("project") == p.path))
+                              or same_path(d.get("project"), p.path))
         if lines:
             data = b"".join(lines)
             items.append(Item(None, f"history/{p.slug}.jsonl", len(data), time.time(),
@@ -460,7 +548,7 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
         if code and p.has_files:
             real = os.path.realpath(p.path)
             for root, (root_prefix, dirs) in seen.items():
-                if real in dirs:
+                if os.path.normcase(real) in dirs:
                     prefix = root_prefix + "/" + Path(os.path.relpath(real, root)).as_posix()
                     prefix = prefix.removesuffix("/.")
                     mine = [i for i in items if i.name.startswith(prefix + "/")]
@@ -471,7 +559,7 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
                            seen_dirs=dirs)
                 seen[real] = (prefix, dirs)
             size, files = sum(i.size for i in mine), sum(not i.folder for i in mine)
-        entry = entries.get(p.path) if p.path else None
+        entry = entries.get(path_key(p.path)) if p.path else None
         entry = entry if isinstance(entry, dict) else {}
         records.append(dict(
             slug=p.slug, path=p.path, code=prefix, bytes=size, files=files,
@@ -519,7 +607,7 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
                 try:
                     src = open(i.source, "rb")
                 except OSError as e:
-                    res.warnings.append(f"{i.source}: {e.strerror}")
+                    res.warnings.append(f"{plain(i.source)}: {e.strerror}")
                     done += i.size
                     continue
                 with src, z.open(info, "w", force_zip64=i.size > 1 << 30) as out:
@@ -527,7 +615,7 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
                         try:
                             block = src.read(CHUNK)
                         except OSError as e:
-                            res.warnings.append(f"{i.source}: only partly saved, {e.strerror}")
+                            res.warnings.append(f"{plain(i.source)}: only partly saved, {e.strerror}")
                             break
                         if not block:
                             break
@@ -560,14 +648,18 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
             raise BackupError(_disk_problem(e, dest.parent)) from e
         raise
     res.archive_bytes = dest.stat().st_size
-    res.same_disk = os.stat(dest).st_dev == os.stat(places.home).st_dev
+    res.same_disk = _drive(dest) == _drive(places.home)
     return res
+
+
+def _drive(path: Path):
+    return os.path.splitdrive(os.path.realpath(path))[0].lower() if WINDOWS else os.stat(path).st_dev
 
 
 def _disk_problem(e: OSError, folder: Path) -> str:
     if e.errno == errno.ENOSPC:
         return f"There is not enough free space in {folder}."
-    if e.errno == errno.EFBIG:
+    if e.errno == errno.EFBIG or getattr(e, "winerror", 0) == 223:
         return ("This drive cannot hold files over 4 GB (it is FAT32). "
                 "Format it as exFAT, or save somewhere else.")
     if e.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
@@ -621,20 +713,44 @@ def suggest_target(backup: Backup, project: Project, places: Places) -> str:
     """Where a project goes here: the same place under this computer's home folder."""
     if not project.path:
         return ""
-    old_windows, new_windows = backup.system == "Windows", os.name == "nt"
-    pure = PureWindowsPath if old_windows else PurePosixPath
     path = pure(project.path)
     try:
-        return str(places.home.joinpath(*path.relative_to(pure(backup.home)).parts))
+        parts = path.relative_to(pure(backup.home)).parts
     except ValueError:
-        return project.path if old_windows == new_windows else str(places.home / path.name)
+        same_system = is_windows_path(project.path) == WINDOWS
+        if same_system and _can_create(project.path):
+            return project.path
+        parts = (path.name or "project",)
+    return str(places.home.joinpath(*map(usable_name, parts)))
+
+
+def suggest_targets(backup: Backup, places: Places) -> dict[str, str]:
+    """A folder for every project. Two different projects never share one."""
+    targets, owners = {}, {}
+    for p in sorted(backup.projects, key=lambda p: len(p.path or "")):
+        target = first = suggest_target(backup, p, places)
+        n = 2
+        while target and not same_path(owners.setdefault(os.path.normcase(target), p.path), p.path):
+            target, n = f"{first} {n}", n + 1
+        targets[p.slug] = target
+    return targets
+
+
+def _can_create(path: str) -> bool:
+    spot = Path(path)
+    while not spot.exists():
+        if spot == spot.parent:
+            return False                      # a drive this computer does not have
+        spot = spot.parent
+    return spot.is_dir() and os.access(spot, os.W_OK)
 
 
 def _safe_join(root: Path, relative: str) -> Path:
     parts = relative.split("/")
-    if any(p in ("", ".", "..") or "\0" in p for p in parts) or \
-            (os.name == "nt" and any(re.search(r'[\\:*?"<>|]', p) for p in parts)):
-        raise BackupError(f"cannot be saved under this name: {relative}")
+    if any(p in ("", ".", "..") or "\0" in p for p in parts):
+        raise BackupError("not a safe file name, skipped")
+    if WINDOWS and any(map(bad_on_windows, parts)):
+        raise BackupError("Windows does not allow this name, skipped")
     return root.joinpath(*parts)
 
 
@@ -644,15 +760,40 @@ def _json_inner(text: str) -> bytes:
 
 def _path_rewriter(old: str | None, new: str):
     """Changes the recorded working folder in a transcript line, and nothing else."""
-    if not old or old == new:
+    if not old or same_path(old, new):
         return None
-    old_sep = "\\" if re.match(r"[A-Za-z]:|\\\\", old) else "/"
-    pattern = re.compile(rb'("cwd"\s*:\s*")' + re.escape(_json_inner(old))
-                         + rb'((?:' + re.escape(_json_inner(old_sep)) + rb'[^"]*)?")')
-    a, b = _json_inner(old_sep), _json_inner(os.sep)
+    windows = is_windows_path(old)
+    old_sep = "\\" if windows else "/"
+    pattern = re.compile(rb'("cwd"\s*:\s*")' + re.escape(_json_inner(old.rstrip(old_sep)))
+                         + rb'((?:' + re.escape(_json_inner(old_sep)) + rb'[^"]*)?")',
+                         re.I if windows else 0)
+    a, b = _json_inner(old_sep), _json_inner("\\" if is_windows_path(new) else "/")
     inner = _json_inner(new)
     return lambda line: pattern.sub(
         lambda m: m[1] + inner + (m[2] if a == b else m[2].replace(a, b)), line)
+
+
+def _link_target(where: str, backup: Backup, old: str | None, new: str) -> str:
+    """A link's text for this system. One that points inside the project follows it."""
+    if old and new and (is_windows_path(where) or where.startswith("/")):
+        try:
+            return str(Path(new).joinpath(*pure(where).relative_to(pure(old)).parts))
+        except ValueError:
+            return where
+    if backup.system == "Windows" and not WINDOWS and not is_windows_path(where):
+        return where.replace("\\", "/")
+    return where.replace("/", "\\") if WINDOWS else where
+
+
+def _make_link(where: str, target: Path) -> None:
+    """Windows needs a special right to create links, so there a linked file is copied."""
+    end = os.path.join(target.parent, where)
+    try:
+        os.symlink(where, target, target_is_directory=os.path.isdir(end))
+    except OSError:
+        if not (WINDOWS and os.path.isfile(end)):
+            raise
+        shutil.copy2(end, target)
 
 
 def old_sessions(projects: list[Project], places: Places) -> int:
@@ -678,21 +819,22 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
         if p.path and not os.path.isabs(target):
             raise BackupError(f"Choose a full folder path for {p.name}.")
         # Claude Code names the folder after the real path, with links resolved.
-        new_slugs[p.slug] = p.slug if not target or target == p.path == os.path.realpath(target) \
-            else slugify(os.path.realpath(target))
+        real = os.path.realpath(target) if target else ""
+        new_slugs[p.slug] = p.slug if not target or same_path(p.path, real) else slugify(real)
 
     with zipfile.ZipFile(backup.file) as z:
-        plan = []           # (zip entry, root folder, relative name, line rewriter)
+        plan = []           # (zip entry, root folder, relative name, line rewriter, project)
         infos = sorted(z.infolist(), key=lambda i: i.filename)
         names = [i.filename for i in infos]
 
-        def take(prefix, root, rewrite=None):
+        def take(prefix, root, rewrite=None, owner=None):
+            root = Path(long_path(root))
             at = bisect_left(names, prefix)
             while at < len(names) and names[at].startswith(prefix):
                 if names[at] == prefix:
                     roots.append(root)
                 else:
-                    plan.append((infos[at], root, names[at][len(prefix):], rewrite))
+                    plan.append((infos[at], root, names[at][len(prefix):], rewrite, owner))
                 at += 1
 
         roots: list[Path] = []
@@ -705,7 +847,7 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
                     if re.fullmatch(r"[A-Za-z0-9_-]+", s.id):
                         take(f"claude/{kind}/{s.id}/", places.claude / kind / s.id)
             if code and p.code_prefix and target:
-                take(p.code_prefix + "/", Path(target))
+                take(p.code_prefix + "/", Path(target), None, p)
         if settings and backup.has_settings:
             take("global/", places.claude)
 
@@ -725,8 +867,9 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
             try:
                 r.mkdir(parents=True, exist_ok=True)
             except OSError as e:
-                raise BackupError(f"Could not create {r}: {e.strerror}") from e
-        for info, root, relative, rewrite in plan:
+                raise BackupError(f"Could not create {plain(r)}: {e.strerror}") from e
+        written = {}        # to notice names that differ only in capitals
+        for info, root, relative, rewrite, owner in plan:
             if cancelled():
                 raise Cancelled
             progress(done, total, info.filename)
@@ -738,12 +881,19 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
                     folders.append((target, _mtime(info)))
                     continue
                 if stat.S_ISLNK(mode):
-                    links.append((target, z.read(info).decode("utf-8", "surrogateescape")))
+                    where = z.read(info).decode("utf-8", "surrogateescape")
+                    links.append((target, _link_target(
+                        where, backup, owner and owner.path,
+                        os.path.realpath(targets[owner.slug]) if owner else "")))
                     continue
                 if not relative.endswith(".jsonl"):
                     rewrite = None
                 mtime = _mtime(info)
+                twin = written.setdefault(str(target).casefold(), target)
                 if os.path.lexists(target):
+                    if twin != target and os.path.lexists(twin) and os.path.samefile(twin, target):
+                        raise BackupError(f"this computer does not tell it apart from "
+                                          f"{twin.name}, skipped")
                     st = os.lstat(target)
                     if stat.S_ISREG(st.st_mode) and abs(st.st_mtime - mtime) < 2 and \
                             (rewrite or st.st_size == info.file_size):
@@ -757,20 +907,28 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
                 target.parent.mkdir(parents=True, exist_ok=True)
                 fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".ccb-")
                 try:
+                    script = False
                     with os.fdopen(fd, "wb") as out, z.open(info) as src:
                         for block in (map(rewrite, src) if rewrite
                                       else iter(lambda: src.read(CHUNK), b"")):
                             if cancelled():
                                 raise Cancelled
+                            script = script or (out.tell() == 0 and block[:2] == b"#!")
                             out.write(block)
                             done += len(block)
                             res.bytes += len(block)
                             progress(min(done, total), total, info.filename)
-                    if os.name == "posix":
-                        os.chmod(tmp, stat.S_IMODE(mode) & 0o777)
-                    os.utime(tmp, (mtime, mtime))
+                    if not WINDOWS:
+                        # Windows has no such permissions, so its backups get the usual ones.
+                        own = stat.S_IMODE(mode) & 0o777 if backup.system != "Windows" else \
+                            0o755 if script else 0o644 if owner else 0o600
+                        os.chmod(tmp, own)
+                    try:
+                        os.utime(tmp, (mtime, mtime))
+                    except (OSError, OverflowError):
+                        pass
                     if os.path.lexists(target):
-                        away = aside.joinpath(*target.absolute().parts[1:])
+                        away = Path(long_path(aside)).joinpath(*Path(plain(target)).parts[1:])
                         away.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(target, away)
                         res.replaced += 1
@@ -792,10 +950,10 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
             try:
                 if not os.path.lexists(target):
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    os.symlink(where, target)
+                    _make_link(where, target)
                     res.files += 1
             except OSError as e:
-                res.warnings.append(f"{target}: link not created, {e.strerror}")
+                res.warnings.append(f"{plain(target)}: link not created, {e.strerror}")
 
         for target, mtime in reversed(folders):
             try:
@@ -839,7 +997,7 @@ def _merge_history(places, z, p, target, res):
             d = load(line)
             if not d or key(d) in known:
                 continue
-            if target and d.get("project") == p.path:
+            if target and same_path(d.get("project"), p.path):
                 d["project"] = os.path.realpath(target)
                 line = json.dumps(d, ensure_ascii=False,
                                   separators=(",", ":")).encode("utf-8", "surrogatepass")
@@ -880,7 +1038,10 @@ def _merge_config(places, backup, chosen, targets, settings, res):
     if servers:
         data["mcpServers"] = {**servers, **(data.get("mcpServers") or {})}
     for path, values in adding.items():
-        entry = data.setdefault("projects", {}).setdefault(path, {})
+        there = data.setdefault("projects", {})
+        name = next((k for k in there if same_path(k, path)),
+                    path.replace("\\", "/") if WINDOWS else path)
+        entry = there.setdefault(name, {})
         for k, v in values.items():
             if not entry.get(k):
                 entry[k] = v

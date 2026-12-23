@@ -380,8 +380,8 @@ class BackUpPage(Page):
         self.window_, self.projects, self.scanner, self.measured = window, [], None, False
         self.extra.setText("Look again")
         self.extra.clicked.connect(self.scan)
-        self.empty_button.setText("Look again")
-        self.empty_button.clicked.connect(self.scan)
+        self.empty_button.setText("Choose Claude Code's folder")
+        self.empty_button.clicked.connect(self.choose_claude)
 
         self.heading("What to save")
         sessions = self.check("Sessions and Claude's memory")
@@ -419,6 +419,14 @@ class BackUpPage(Page):
             self.window_.prefs.setValue("folder", got)
             self.show_folder()
 
+    def choose_claude(self):
+        got = QFileDialog.getExistingDirectory(
+            self, "Claude Code's folder, usually named .claude", str(Path.home()),
+            QFileDialog.ShowDirsOnly)
+        if got:
+            self.window_.places = cb.Places.at(Path(got))
+            self.scan()
+
     def scan(self):
         self.projects, self.measured = [], False
         self.list.fill([], None)
@@ -433,7 +441,7 @@ class BackUpPage(Page):
         self.empty_button.show()
         self.empty_text.setText(
             f"No Claude Code projects were found in {short(str(self.window_.places.claude))}.\n"
-            "They appear here after you use Claude Code in a folder.")
+            "If you moved it with CLAUDE_CONFIG_DIR, choose the folder.")
         self.list.fill(projects, lambda p: p.note or short(p.path or ""))
         self.measure()
 
@@ -555,7 +563,7 @@ class RestorePage(Page):
             QMessageBox.warning(self, cb.APP, str(e))
             return
         self.backup = b
-        self.targets = {p.slug: cb.suggest_target(b, p, self.window_.places) for p in b.projects}
+        self.targets = cb.suggest_targets(b, self.window_.places)
         self.settings.setEnabled(b.has_settings)
         self.settings.setChecked(b.has_settings)
         any_code = any(p.has_files for p in b.projects)
@@ -611,8 +619,10 @@ class RestorePage(Page):
             (f"{count(old, 'session')} here {'is' if old == 1 else 'are'} old enough for "
              "Claude Code to delete. " if old else "Claude Code deletes old sessions by itself. ")
             + "This sets its limit to 10 years.")
-        spots = [self.targets[p.slug] for p in picked if self.targets[p.slug]]
-        clash = len(spots) != len({os.path.realpath(s) for s in spots})
+        owners = {}          # one project can appear twice, as c:\\work and C:\\work
+        clash = any(not cb.same_path(owners.setdefault(
+            os.path.normcase(os.path.realpath(self.targets[p.slug])), p.path), p.path)
+            for p in picked if self.targets[p.slug])
         self.hint.setText("Two projects would go to the same folder. Change one of them."
                           if clash else "")
         self.main.setText("Restore everything" if picked and len(picked) == len(b.projects)
@@ -892,6 +902,9 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(cb.APP)
     app.setDesktopFileName("claude-code-backup")
+    if cb.WINDOWS:                    # so the taskbar shows this icon and not Python's
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("claude-code-backup")
     app.setStyle(Look("Fusion"))
     app.setWindowIcon(make_icon())
     w = Window()

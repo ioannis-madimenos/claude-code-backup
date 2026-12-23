@@ -9,14 +9,18 @@ a laptop.
 
 ## Start it
 
-You need Python 3.10 or newer.
+Works on Windows, macOS and Linux, and moves projects between them. You need Python 3.10
+or newer. In the program's folder:
 
-```bash
-pip install -r requirements.txt
-python claude_backup.py
-```
+| | |
+|---|---|
+| Windows | `py -m pip install -r requirements.txt`<br>`py claude_backup.py` |
+| macOS | `python3 -m venv .venv`<br>`.venv/bin/pip install -r requirements.txt`<br>`.venv/bin/python claude_backup.py` |
+| Arch, CachyOS | `sudo pacman -S pyside6`<br>`python claude_backup.py` |
+| Other Linux | the same as macOS |
 
-On Arch and CachyOS, install PySide6 with `sudo pacman -S pyside6` instead of pip.
+If you use Claude Code inside WSL, run this inside WSL too: its sessions are kept there,
+not in Windows.
 
 ## Moving to a new computer
 
@@ -58,6 +62,17 @@ asks again whether you trust each folder.
   sets `cleanupPeriodDays` to 10 years, so restored sessions stay.
 - If your home folder itself is a project, only its sessions are saved.
 
+## Between different systems
+
+- `C:\Users\mad\work` becomes `/home/ioannis/work` or `/Users/ioannis/work`, and the other
+  way round. A project from a drive or folder that is not available goes to your home folder.
+  You can choose another place for each project before restoring.
+- Going to Windows, files with names Windows does not allow (`a:b`, `con`) are skipped and
+  listed. Links become copies of the file if Windows does not let you create links.
+- On Windows and macOS, two files whose names differ only in capitals cannot both exist.
+  The second one is listed.
+- Coming from Windows, scripts that start with `#!` are made executable.
+
 ## Limits
 
 - Paths written inside settings, hooks, MCP servers or git worktrees are not changed.
@@ -66,12 +81,14 @@ asks again whether you trust each folder.
   `claude --resume`.
 - A drive formatted as FAT32 cannot hold a backup over 4 GB. Use exFAT.
 - Session files are an internal format of Claude Code and may change. Tested with 2.1.357.
-- Tested on Linux only so far.
 
 ## Tests
 
 ```bash
 python -m unittest -v
+WITH_CLAUDE_CODE=1 python -m unittest -v   # also with the real Claude Code, offline
 ```
+
+GitHub runs both on Windows, macOS and Linux after every change.
 
 This is an independent project, not made by Anthropic.
