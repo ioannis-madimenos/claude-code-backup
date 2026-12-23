@@ -891,7 +891,7 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
                 mtime = _mtime(info)
                 twin = written.setdefault(str(target).casefold(), target)
                 if os.path.lexists(target):
-                    if twin != target and os.path.lexists(twin) and os.path.samefile(twin, target):
+                    if str(twin) != str(target) and os.path.lexists(twin) and os.path.samefile(twin, target):
                         raise BackupError(f"this computer does not tell it apart from "
                                           f"{twin.name}, skipped")
                     st = os.lstat(target)
