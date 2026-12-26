@@ -58,6 +58,13 @@ asks again whether you trust each folder.
   cancelled or failed backup never looks finished.
 - Restoring keeps files that are already there. If you choose to replace them, the old
   ones are moved to `Claude Code replaced files` in your home folder.
+- A git repository (`.git`) is restored whole or not at all, because mixing the files of
+  two hides commits. If the one that is there differs from the backup, it is kept as it is
+  and you are told; to get both, restore the project to another folder. If you choose to
+  replace, the whole old `.git` is moved away first. Repositories inside a project are
+  decided one by one, and submodules go with the repository that holds them.
+- If a restore was cancelled or the disk filled up, restore again and it continues, also
+  inside `.git`. Git does not see a repository there until it is complete.
 - Claude Code deletes sessions older than 30 days when it starts. **Keep old sessions**
   sets `cleanupPeriodDays` to 10 years, so restored sessions stay.
 - If your home folder itself is a project, only its sessions are saved.
