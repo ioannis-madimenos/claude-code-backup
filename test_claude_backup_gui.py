@@ -39,6 +39,8 @@ class Window(Computers):
     def test_backup_and_restore(self):
         self.project(self.old, "site", files={"index.php": "<?php"})
         self.project(self.old, "app", "s2")
+        ids = ("%s-0000-4000-8000-000000000000" % (c * 8) for c in "ab")
+        (self.new.desktop[0] / "claude-code-sessions").joinpath(*ids).mkdir(parents=True)
         w = gui.Window()
         w.show()
         w.back.folder = self.tmp / "usb"
@@ -55,9 +57,14 @@ class Window(Computers):
         w.restore.main.click()
         self.until(lambda: not w.busy)
         self.assertEqual(w.status_title.text(), "2 projects restored")
+        self.assertIn("2 sessions added to the Claude desktop app", w.status_text.text())
         self.assertEqual((self.new.home / "site/index.php").read_text(), "<?php")
         self.until(lambda: w.back.measured)
         self.assertEqual(len(cb.find_projects(self.new)), 2)
+        self.project(self.new, "later", "s3")
+        w.restore.add.click()
+        self.until(lambda: not w.busy)
+        self.assertEqual(w.status_title.text(), "1 session added to the Claude desktop app")
         w.close()
 
 

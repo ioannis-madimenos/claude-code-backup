@@ -31,11 +31,26 @@ not in Windows.
 
 Try step 4 before you format the old computer.
 
+### If you use the Claude desktop app
+
+The app keeps its own list of sessions for each account, so it needs one more step. On the
+new computer, before step 3, install the app, sign in, start any session in **Code** and
+quit the app (closing its window can leave it running). After restoring, open it again.
+
+Already restored, and the app does not show the sessions? Get the app ready in the same way,
+then press **Add the sessions already here** in the **Restore** tab. It restores nothing, so
+your work since then is safe. If you open the backup first, the titles you gave and the
+archived sessions are kept too, when the backup has them.
+
+Do not restore the whole `.zip` a second time for this: files you deleted since then would
+come back, also inside `.git`.
+
 ## What is saved
 
 | | |
 |---|---|
 | Sessions | Transcripts, subagents, checkpoints, task lists and typed-prompt history |
+| Desktop app | Titles, dates and which sessions are archived, for its list |
 | Memory | What Claude noted about each project |
 | Project files | The whole folder, with `.git` and `.env` (optional) |
 | Settings | `settings.json`, `CLAUDE.md`, skills, agents, commands, rules, MCP servers and more (optional) |
@@ -60,6 +75,11 @@ asks again whether you trust each folder.
   ones are moved to `Claude Code replaced files` in your home folder.
 - Claude Code deletes sessions older than 30 days when it starts. **Keep old sessions**
   sets `cleanupPeriodDays` to 10 years, so restored sessions stay.
+- The desktop app reads its list from `claude-code-sessions` in its own folder
+  (`~/.config/Claude` on Linux), under the signed-in account. Restoring adds one small file
+  there for each session. It changes one that is there only if its folder is gone. Sessions
+  you deleted in the app, empty ones and ones run by scripts (`claude -p`) are left out.
+  Permission modes and connectors are not carried over.
 - If your home folder itself is a project, only its sessions are saved.
 
 ## Between different systems
@@ -76,9 +96,11 @@ asks again whether you trust each folder.
 ## Limits
 
 - Paths written inside settings, hooks, MCP servers or git worktrees are not changed.
-- Sessions made in the Claude desktop app are saved too if they are in
-  `~/.claude/projects`, but they may not appear in the app's own list. Open them with
-  `claude --resume`.
+- The desktop app's list is an internal format too and may change. If a session does not
+  appear, type `/resume` in the app's prompt box or run `claude --resume` in its folder.
+  Pins, groups and Cowork sessions are not restored.
+- On Windows, Python from the Microsoft Store cannot add sessions to the desktop app's list.
+  Use Python from python.org.
 - A drive formatted as FAT32 cannot hold a backup over 4 GB. Use exFAT.
 - Session files are an internal format of Claude Code and may change. Tested with 2.1.357.
 

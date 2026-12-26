@@ -9,6 +9,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 import claude_backup as cb
 
@@ -36,7 +37,7 @@ class Computers(unittest.TestCase):
     def pc(self, name):
         home = self.tmp / name
         home.mkdir(parents=True)
-        return cb.Places(home, home / ".claude", home / ".claude.json")
+        return cb.Places(home, home / ".claude", home / ".claude.json", (home / "app",))
 
     def project(self, pc, name, sid="s1", text="Fix the form", files=None, age=0):
         path = pc.home / name
@@ -315,6 +316,246 @@ class Backup(Computers):
     def test_counts_sessions_about_to_expire(self):
         self.project(self.old, "a", age=40)
         self.assertEqual(cb.old_sessions(cb.find_projects(self.old), self.new), 1)
+
+
+class DesktopApp(Computers):
+    """The list of sessions that the Claude desktop app keeps for itself."""
+    ONE, TWO, THREE = ("%s-0000-4000-8000-000000000000" % (c * 8) for c in "abc")
+
+    def app(self, pc, account=ONE, organization=TWO):
+        """Signed in to the desktop app, which was used once."""
+        folder = pc.desktop[0] / "claude-code-sessions" / account / organization
+        folder.mkdir(parents=True)
+        write(pc.desktop[0] / "config.json", json.dumps({"lastKnownAccountUuid": account}))
+        return folder
+
+    def record(self, folder, name="local_x", **kw):
+        write(folder / f"{name}.json", json.dumps({"sessionId": name, **kw}))
+
+    def listed(self, folder):
+        rows = [json.loads(f.read_text("utf-8")) for f in sorted(folder.glob("local_*.json"))]
+        for f, row in zip(sorted(folder.glob("local_*.json")), rows):
+            self.assertEqual(f.stem, row["sessionId"])
+        return {r["cliSessionId"]: r for r in rows}
+
+    def test_keeps_what_the_app_knew(self):
+        path = self.project(self.old, "Έργα/site")
+        self.record(self.app(self.old), cliSessionId="s1", cwd=str(path), originCwd=str(path),
+                    title="Η φόρμα", titleSource="user", isArchived=True, createdAt=1000,
+                    lastActivityAt=2000, lastFocusedAt=3000, model="opus",
+                    permissionMode="bypassPermissions", remoteMcpServersConfig=[{"key": "SECRET"}],
+                    transcriptUnavailable=True)
+        self.back_up()
+        with zipfile.ZipFile(self.out) as z:
+            self.assertNotIn(b"SECRET", z.read("manifest.json"))
+        here = self.app(self.new, self.THREE, self.ONE)           # another account
+        res = self.restore()
+        self.assertEqual((res.listed, res.desktop_note, res.warnings), (1, "", []))
+        there = str(self.new.home / "Έργα/site")
+        self.assertEqual(self.listed(here), {"s1": {
+            "sessionId": "local_x", "cliSessionId": "s1", "cwd": there, "originCwd": there,
+            "title": "Η φόρμα", "titleSource": "user", "isArchived": True, "createdAt": 1000,
+            "lastActivityAt": 2000, "lastFocusedAt": 3000, "model": "opus",
+            "permissionMode": "default", "remoteMcpServersConfig": [],
+            "alwaysAllowedReasons": [], "sessionPermissionUpdates": []}})
+        self.assertEqual(self.restore().listed, 0)                # nothing doubled
+
+    def test_backup_made_before_the_app_was_known(self):
+        self.project(self.old, "a", age=3)
+        when = self.session(self.old, self.old.home / "a").stat().st_mtime
+        self.back_up()
+        with zipfile.ZipFile(self.out) as z:
+            parts = {i: z.read(i) for i in z.infolist()}
+        with zipfile.ZipFile(self.out, "w") as z:
+            for i, data in parts.items():
+                if i.filename == "manifest.json":
+                    data = json.loads(data)
+                    del data["desktop"]
+                    data = json.dumps(data)
+                z.writestr(i, data)
+        self.restore(desktop=False)                               # what was done until now
+        here = self.app(self.new)
+        self.assertEqual(self.restore().listed, 1)
+        row = self.listed(here)["s1"]
+        self.assertEqual((row["title"], row["cwd"], row["isArchived"]),
+                         ("Fix the form", str(self.new.home / "a"), False))
+        for k in ("createdAt", "lastActivityAt", "lastFocusedAt"):
+            self.assertIs(type(row[k]), int)
+            self.assertLess(abs(row[k] / 1000 - when), 2)
+
+    def test_start_comes_from_the_transcript(self):
+        path = self.project(self.old, "a")
+        with open(self.session(self.old, path), "a", newline="") as f:
+            f.write(line(type="user", entrypoint="cli", timestamp="2026-01-02T03:04:05.678Z"))
+        self.back_up()
+        here = self.app(self.new)
+        self.restore()
+        self.assertEqual(self.listed(here)["s1"]["createdAt"], 1767323045678)
+
+    def test_leaves_out_what_nobody_would_look_for(self):
+        for sid in ("deleted", "earlier", "program", "empty", "good", "asked",
+                    "released"):
+            path = self.project(self.old, "a", sid)
+        self.session(self.old, path, "empty").write_text(line(type="user", cwd=str(path)))
+        for sid in ("program", "asked"):
+            with open(self.session(self.old, path, sid), "a", newline="") as f:
+                f.write(line(type="user", entrypoint="sdk-cli", timestamp="2026-01-02T03:04:05Z"))
+        app = self.app(self.old)
+        write(app / "deleted_deleted", "1")
+        write(self.session(self.old, path).parent / "released.desktop-released.json",
+              '{"reason":"delete"}')
+        self.record(app, cliSessionId="good", priorCliSessionIds=["earlier"], lastActivityAt=None)
+        self.record(app, "local_y", cliSessionId="asked")
+        self.back_up()
+        here = self.app(self.new)
+        self.assertEqual(self.restore().listed, 2)
+        self.assertEqual(set(self.listed(here)), {"good", "asked"})
+        self.assertGreater(self.listed(here)["good"]["lastActivityAt"], 1e12)
+        self.assertTrue(self.session(self.new, self.new.home / "a", "deleted").exists())
+
+    def test_what_the_app_has_here_stays(self):
+        self.project(self.old, "a")
+        self.project(self.old, "b", "s2")
+        old = self.app(self.old)
+        self.record(old, cliSessionId="s1", title="old")
+        self.record(old, "local_y", cliSessionId="s2", title="two")
+        self.back_up()
+        here = self.app(self.new)
+        self.record(here, "local_z", cliSessionId="s1", title="mine")
+        self.record(here, "local_y", cliSessionId="other", title="other")
+        write(here / "local_bad.json", "{broken")
+        self.record(here, "local_odd", cliSessionId=["x"], priorCliSessionIds=3)
+        self.assertEqual(self.restore(replace=True).listed, 1)
+        (here / "local_bad.json").unlink()
+        (here / "local_odd.json").unlink()
+        rows = self.listed(here)
+        self.assertEqual({k: r["title"] for k, r in rows.items()},
+                         {"s1": "mine", "other": "other", "s2": "two"})
+        self.assertEqual(rows["s2"]["sessionId"], "local_s2")
+
+    def test_worktree_keeps_its_main_folder(self):
+        main = self.project(self.old, "a")
+        tree = self.project(self.old, "a/.claude/worktrees/w", "s2")
+        self.record(self.app(self.old), cliSessionId="s2", cwd=str(tree), originCwd=str(main))
+        self.back_up()
+        here = self.app(self.new)
+        self.restore()
+        row = self.listed(here)["s2"]
+        self.assertEqual(row["originCwd"], str(self.new.home / "a"))
+        self.assertEqual(row["cwd"], str(self.new.home / "a/.claude/worktrees/w"))
+
+    def test_finds_the_account(self):
+        app = self.new.desktop[0]
+        self.assertIsNone(cb.desktop_list(self.new))
+        write(app / "config.json", json.dumps({"lastKnownAccountUuid": self.ONE}))
+        other = app / "claude-code-sessions" / self.TWO / self.TWO
+        other.mkdir(parents=True)
+        self.assertIsNone(cb.desktop_list(self.new))              # not a list that is shown
+        mine = app / "claude-code-sessions" / self.ONE
+        self.record(mine / self.TWO, cliSessionId="a")
+        self.record(mine / self.THREE, cliSessionId="b")
+        for name, when in ((self.TWO, 2e9), (self.THREE, 1e9)):
+            for f in (mine / name / "local_x.json", mine / name):
+                os.utime(f, (when, when))
+        self.assertEqual(cb.desktop_list(self.new), mine / self.TWO)
+        # The open organization, even before it has a folder.
+        open_one = self.TWO.replace("b", "d")
+        write(app / "config.json", json.dumps({"lastKnownAccountUuid": self.ONE,
+                                               "lastActiveOrgUuid": open_one}))
+        self.assertEqual(cb.desktop_list(self.new), mine / open_one)
+        (app / "config.json").unlink()
+        self.assertIsNotNone(cb.desktop_list(self.new))
+
+    def test_says_what_to_do_without_the_app(self):
+        self.project(self.old, "a")
+        self.back_up()
+        self.assertEqual(self.restore().desktop_note, "")         # never used the app
+        self.record(self.app(self.old), cliSessionId="s1")
+        self.back_up()
+        self.assertIn("sign in", self.restore().desktop_note)
+        self.new.desktop[0].mkdir()
+        res = self.restore()
+        self.assertIn("sign in", res.desktop_note)
+        self.assertEqual(os.listdir(self.new.desktop[0]), [])
+
+    def test_only_for_the_folder_in_use(self):
+        usual = Path.home() / ".claude"
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            self.assertTrue(cb.Places.at(usual).desktop)
+            self.assertEqual(cb.Places.at(self.tmp).desktop, ())
+            os.environ["CLAUDE_CONFIG_DIR"] = str(self.tmp)
+            self.assertTrue(cb.Places.find().desktop)
+            self.assertEqual(cb.Places.at(usual).desktop, ())
+        self.new.desktop = ()
+        with mock.patch("claude_backup.desktop_folders", lambda home: (self.tmp,)):
+            self.assertIn("does not use", cb.list_here(self.new).desktop_note)
+
+    def test_adds_what_is_here_and_restores_nothing(self):
+        path = self.project(self.old, "a")
+        self.record(self.app(self.old), cliSessionId="s1", title="Mine", originCwd=str(path))
+        self.back_up()
+        chosen = self.new.home / "Work" / "a"
+        self.restore({cb.slugify(str(path)): str(chosen)})
+        (chosen / "index.php").unlink()                           # work done since then
+        self.project(self.new, "later", "s2", text="New here")
+        here = self.app(self.new)
+        res = cb.list_here(self.new, cb.open_backup(self.out))
+        self.assertEqual((res.listed, res.files, res.warnings), (2, 0, []))
+        rows = self.listed(here)
+        self.assertEqual({k: (r["title"], r["cwd"], r["originCwd"]) for k, r in rows.items()}, {
+            "s1": ("Mine", str(chosen), str(chosen)),
+            "s2": ("New here", str(self.new.home / "later"), str(self.new.home / "later"))})
+        self.assertEqual(os.listdir(chosen), [])
+        self.assertFalse((self.new.home / "a").exists())
+        self.assertEqual(cb.list_here(self.new).listed, 0)
+
+    def test_corrects_a_record_whose_folder_is_gone(self):
+        self.project(self.old, "a")
+        self.project(self.old, "b", "s2")
+        self.back_up()
+        here = self.app(self.new)
+        self.record(here, cliSessionId="s1", cwd=str(self.tmp / "gone"), color="red",
+                    transcriptUnavailable=True)
+        self.record(here, "local_y", cliSessionId="s2", cwd=str(self.tmp))
+        self.assertEqual(self.restore().listed, 1)
+        there = str(self.new.home / "a")
+        rows = self.listed(here)
+        self.assertEqual(rows["s1"], {"sessionId": "local_x", "cliSessionId": "s1", "cwd": there,
+                                      "originCwd": there, "color": "red"})
+        self.assertEqual(rows["s2"]["cwd"], str(self.tmp))
+
+    def test_sessions_that_begin_with_something_else(self):
+        path = self.project(self.old, "a")
+        command = "<command-message>init</command-message>\n<command-name>/init</command-name>"
+        said = line(type="assistant", message={"role": "assistant", "content": []})
+        for sid, content, then in (
+                ("command", command, said), ("cleared", command.replace("init", "clear"), ""),
+                ("editor", [{"type": "text", "text": "<ide_opened_file>x</ide_opened_file>"},
+                            {"type": "text", "text": "Fix the login"}], said),
+                ("both", command, said + line(type="user", cwd=str(path), message={
+                    "role": "user", "content": "Now the menu"}))):
+            write(self.session(self.old, path, sid), line(type="user", cwd=str(path), message={
+                "role": "user", "content": content}) + then)
+        self.back_up()
+        here = self.app(self.new)
+        self.restore()
+        self.assertEqual({k: r["title"] for k, r in self.listed(here).items()}, {
+            "s1": "Fix the form", "command": "/init", "editor": "Fix the login",
+            "both": "Now the menu"})
+
+    @unittest.skipIf(WINDOWS, "Windows has another sign")
+    def test_notices_the_open_app(self):
+        lock = self.new.desktop[0] / "SingletonLock"
+        lock.parent.mkdir()
+        self.assertFalse(cb.desktop_running(self.new))
+        lock.symlink_to(f"my-pc-{os.getpid()}")
+        self.assertTrue(cb.desktop_running(self.new))
+        child = subprocess.Popen([sys.executable, "-c", ""])
+        child.wait()
+        lock.unlink()
+        lock.symlink_to(f"my-pc-{child.pid}")
+        self.assertFalse(cb.desktop_running(self.new))
 
 
 @unittest.skipUnless(os.environ.get("WITH_CLAUDE_CODE") and shutil.which("claude"),
