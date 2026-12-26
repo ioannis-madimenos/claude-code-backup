@@ -804,14 +804,136 @@ def old_sessions(projects: list[Project], places: Places) -> int:
     return sum(s.modified < limit for p in projects for s in p.sessions)
 
 
+@dataclass
+class GitFolder:
+    """A git repository's own folder in the backup, and where it goes. Its files only make
+    sense together, so it is restored as a whole or not at all."""
+    path: Path
+    source: str                                     # its name in the backup
+    entries: dict[str, zipfile.ZipInfo] = field(default_factory=dict)      # "/HEAD" and so on
+    keep: bool = False                              # leave the one that is here alone
+
+
+def _git_part(prefix: str, relative: str, bare: set[str]) -> str:
+    """The start of relative that names the outermost .git, or an empty string. A submodule's
+    repository is inside the .git of its project. One nested as a folder has its own."""
+    parts = relative.rstrip("/").split("/")
+    for n, part in enumerate(parts, 1):
+        name = "/".join(parts[:n])
+        if part == ".git" or prefix + name in bare:
+            return name
+    return ""
+
+
+def _is_own_git(git: GitFolder, cancelled) -> bool:
+    """True if there is a repository here that differs from the one in the backup. One that
+    holds only untouched files of the backup is not: it is what a stopped restore left
+    behind, and can be completed."""
+    if not os.path.lexists(git.path):
+        return False
+    trouble: list[str] = []
+    if os.path.isdir(git.path) and not os.path.islink(git.path):
+        here = walk(git.path, "", warnings=trouble, cancelled=cancelled)
+    else:                                           # a worktree's or submodule's .git file
+        st = os.lstat(git.path)
+        here = [Item(None, "", st.st_size, st.st_mtime,
+                     link="" if stat.S_ISLNK(st.st_mode) else None)]
+    same, touched = 0, False
+    for i in here:
+        name = i.name.rpartition("/")[2]
+        if i.folder or name in JUNK or name.startswith(".ccb-"):
+            continue
+        info = git.entries.get(i.name)
+        link = info is not None and stat.S_ISLNK(info.external_attr >> 16)
+        if info is not None and link == (i.link is not None) and (
+                link or i.size == info.file_size and abs(i.mtime - _mtime(info)) < 2):
+            same += 1
+        else:
+            touched = True
+    return bool(trouble) or touched and same < len(git.entries)
+
+
+def _points_into(pointer: str, git: GitFolder, others) -> bool:
+    """True if a .git file leads to something missing from a repository that is kept.
+    Restoring it would make git fail, for a submodule even in the project around it."""
+    if not pointer.startswith("gitdir:"):
+        return False
+    where = os.path.normpath(os.path.join(plain(git.path.parent), pointer[7:].strip()))
+    return not os.path.exists(long_path(where)) and any(
+        o.keep and inside(where, plain(o.path)) for o in others)
+
+
+def _set_aside(path: Path, aside: Path) -> None:
+    away = Path(long_path(aside)).joinpath(*Path(plain(path)).parts[1:])
+    away.parent.mkdir(parents=True, exist_ok=True)
+    if WINDOWS and path.is_dir() and not path.is_symlink():
+        # Moving to another drive cannot delete read-only files, which git's objects are.
+        for folder, _, files in os.walk(path):
+            for f in files:
+                os.chmod(os.path.join(folder, f), stat.S_IWRITE)
+    shutil.move(path, away)
+
+
+def _prepare_git(z, gits, replace, aside, res, cancelled) -> None:
+    """Decides which repositories to restore, before anything is written. With replace, the
+    ones that are here are moved away whole, so old and new files never mix."""
+    gits, taken, own = list(gits), set(), []
+    for git in gits:
+        place = os.path.normcase(git.path)
+        if place in taken:
+            git.keep = True
+            res.warnings.append(f"{plain(git.path)}: two git repositories of the backup go "
+                                f"here, {git.source} was left out")
+        elif _is_own_git(git, cancelled):
+            own.append(git)
+        taken.add(place)
+    for git in own:
+        if not replace:
+            git.keep = True
+            res.warnings.append(
+                f"{plain(git.path)}: the git repository here is not the same as in the backup, "
+                "so it was kept and nothing was mixed into it. To also get the one from the "
+                "backup, restore the project to another folder")
+            continue
+        if cancelled():
+            raise Cancelled
+        try:
+            _set_aside(git.path, aside)
+            res.replaced += 1
+            res.replaced_dir = aside
+        except (OSError, shutil.Error) as e:
+            if getattr(e, "errno", None) == errno.ENOSPC:
+                raise BackupError("There is not enough free space to keep the replaced "
+                                  "files.") from e
+            git.keep = True
+            res.warnings.append(f"{plain(git.path)}: could not be moved away, so it was not "
+                                f"replaced, {getattr(e, 'strerror', None) or e}")
+    for git in gits:
+        info = git.entries.get("")
+        if git.keep or info is None or stat.S_ISLNK(info.external_attr >> 16) \
+                or os.path.lexists(git.path):
+            continue
+        try:
+            pointer = z.read(info).decode("utf-8", "surrogateescape")
+        except zipfile.BadZipFile:
+            continue                                # reported when its turn comes
+        if _points_into(pointer, git, gits):
+            git.keep = True
+            res.warnings.append(f"{plain(git.path)}: left out, because it belongs to a git "
+                                "repository that was kept as it is here")
+
+
 def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=True,
             settings=True, replace=False, keep_old_sessions=True,
             progress=lambda done, total, what: None, cancelled=lambda: False) -> Result:
     """Restores the projects in targets (slug to folder on this computer). Files that
-    are already here stay, or with replace are first moved to a folder of their own."""
+    are already here stay, or with replace are first moved to a folder of their own. A git
+    repository counts as one thing: see _prepare_git."""
     res = Result()
     stamp = f"{datetime.now():%Y-%m-%d-%H%M%S}"
     aside = places.home / "Claude Code replaced files" / stamp
+    while aside.exists():                           # one of the same second
+        aside = aside.with_name(aside.name + "-2")
     chosen = [p for p in backup.projects if p.slug in targets]
     new_slugs = {}
     for p in chosen:
@@ -823,9 +945,27 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
         new_slugs[p.slug] = p.slug if not target or same_path(p.path, real) else slugify(real)
 
     with zipfile.ZipFile(backup.file) as z:
-        plan = []           # (zip entry, root folder, relative name, line rewriter, project)
+        plan = []   # (zip entry, root folder, relative name, line rewriter, project, git folder)
         infos = sorted(z.infolist(), key=lambda i: i.filename)
         names = [i.filename for i in infos]
+        every = set(names)
+        bare = {n[:-5] for n in names if n.endswith("/HEAD")
+                and n[:-4] + "objects/" in every and n[:-4] + "refs/" in every}
+        gits: dict[tuple[str, str], GitFolder] = {}
+
+        def git_folder(prefix, root, relative, info):
+            part = _git_part(prefix, relative, bare)
+            if not part:
+                return None
+            try:
+                path = _safe_join(root, part)
+            except BackupError:
+                return None                         # reported when its turn comes
+            git = gits.setdefault((os.path.normcase(path), prefix + part),
+                                  GitFolder(path, prefix + part))
+            if not info.is_dir():
+                git.entries[relative[len(part):]] = info
+            return git
 
         def take(prefix, root, rewrite=None, owner=None):
             root = Path(long_path(root))
@@ -834,7 +974,9 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
                 if names[at] == prefix:
                     roots.append(root)
                 else:
-                    plan.append((infos[at], root, names[at][len(prefix):], rewrite, owner))
+                    relative = names[at][len(prefix):]
+                    plan.append((infos[at], root, relative, rewrite, owner,
+                                 git_folder(prefix, root, relative, infos[at])))
                 at += 1
 
         roots: list[Path] = []
@@ -850,6 +992,9 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
                 take(p.code_prefix + "/", Path(target), None, p)
         if settings and backup.has_settings:
             take("global/", places.claude)
+        # Without its HEAD a folder is no repository to git, so HEAD goes last, the outermost
+        # one after all others: git cannot change a repository that is not complete yet.
+        plan.sort(key=lambda e: (1, -e[2].count("/")) if e[5] and e[2].endswith("/HEAD") else (0, 0))
 
         total = sum(i.file_size for i, *_ in plan) or 1
         spot = places.home
@@ -862,6 +1007,7 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
             raise BackupError(f"Restoring needs {human(total)} and there is not that much "
                               f"free space in {spot}.")
 
+        _prepare_git(z, gits.values(), replace, aside, res, cancelled)
         done, links, folders = 0, [], []
         for r in roots:
             try:
@@ -869,9 +1015,12 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
             except OSError as e:
                 raise BackupError(f"Could not create {plain(r)}: {e.strerror}") from e
         written = {}        # to notice names that differ only in capitals
-        for info, root, relative, rewrite, owner in plan:
+        for info, root, relative, rewrite, owner, git in plan:
             if cancelled():
                 raise Cancelled
+            if git and git.keep:
+                done += info.file_size
+                continue
             progress(done, total, info.filename)
             try:
                 target = _safe_join(root, relative.rstrip("/"))
@@ -928,9 +1077,7 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
                     except (OSError, OverflowError):
                         pass
                     if os.path.lexists(target):
-                        away = Path(long_path(aside)).joinpath(*Path(plain(target)).parts[1:])
-                        away.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(target, away)
+                        _set_aside(target, aside)
                         res.replaced += 1
                         res.replaced_dir = aside
                     os.replace(tmp, target)
