@@ -593,7 +593,7 @@ class RealGit(Computers):
         self.assertEqual(len(self.restore().warnings), 1)
         self.assertEqual(self.log(there / "sub"), ["new in sub", "lib"])
         # A project here without that submodule must not get a .git file that leads nowhere.
-        shutil.rmtree(there)
+        there.rename(self.new.home / "first")       # Windows does not delete read-only files
         there.mkdir()
         self.git(there, "init", "-q")
         self.commit(there, "another start")
