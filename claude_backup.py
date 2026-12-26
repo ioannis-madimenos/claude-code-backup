@@ -48,6 +48,12 @@ STORED = {".zip", ".gz", ".xz", ".bz2", ".zst", ".7z", ".rar", ".jpg", ".jpeg", 
           ".m4a", ".flac", ".woff", ".woff2", ".whl", ".jar", ".apk", ".docx", ".xlsx"}
 JUNK = {".DS_Store", "Thumbs.db"}
 KEEP_DAYS = 3650
+# What to keep of the desktop app's record of a session. Its permission mode and
+# connectors stay behind: they can switch off questions, or hold keys.
+DESKTOP_KEYS = ("sessionId", "originCwd", "title", "titleSource", "isArchived", "model",
+                "effort", "createdAt", "lastActivityAt", "lastFocusedAt")
+UUID = r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+UNTITLED = "Untitled session"
 WINDOWS = os.name == "nt"
 
 
@@ -124,6 +130,7 @@ class Places:
     home: Path
     claude: Path      # ~/.claude
     config: Path      # ~/.claude.json
+    desktop: tuple[Path, ...] = ()    # where the Claude desktop app may keep its data
 
     @classmethod
     def find(cls) -> "Places":
@@ -135,11 +142,26 @@ class Places:
         """For a Claude Code folder that may not be the usual one."""
         home, base = Path.home(), base.absolute()
         usual = same_path(str(base), str(home / ".claude"))
-        return cls(home, base, home / ".claude.json" if usual else base / ".claude.json")
+        # The desktop app looks for transcripts in the same folder as Claude Code.
+        used = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser()
+        return cls(home, base, home / ".claude.json" if usual else base / ".claude.json",
+                   desktop_folders(home) if same_path(str(base), str(used.absolute())) else ())
 
     @property
     def projects(self) -> Path:
         return self.claude / "projects"
+
+
+def desktop_folders(home: Path) -> tuple[Path, ...]:
+    if WINDOWS:
+        roaming = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+        local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+        # The last two are for the app from the Microsoft Store, before and after late 2026.
+        return (roaming / "Claude", *local.glob("Packages/Claude_*/LocalCache/Roaming/Claude"),
+                *local.glob("Claude-Data/claude_*"))
+    if sys.platform == "darwin":
+        return (home / "Library" / "Application Support" / "Claude",)
+    return (Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "Claude",)
 
 
 def slugify(path: str) -> str:
@@ -187,6 +209,22 @@ def claude_running(places: Places) -> bool:
     for f in (places.claude / "sessions").glob("*.json"):
         pid = read_json(f).get("pid") or (int(f.stem) if f.stem.isdigit() else 0)
         if isinstance(pid, int) and pid > 1 and _alive(pid):
+            return True
+    return False
+
+
+def desktop_running(places: Places) -> bool:
+    """True if the Claude desktop app is open, also without a window."""
+    for base in places.desktop:
+        if WINDOWS:
+            if (base / "lockfile").exists():       # Windows deletes it with the process
+                return True
+            continue
+        try:
+            pid = os.readlink(base / "SingletonLock").rpartition("-")[2]
+        except OSError:
+            continue
+        if pid.isdigit() and int(pid) > 1 and _alive(int(pid)):
             return True
     return False
 
@@ -251,16 +289,21 @@ class Project:
         return max((s.modified for s in self.sessions), default=0.0)
 
 
-def _text(content) -> str:
-    if isinstance(content, list):
-        content = next((c.get("text", "") for c in content
-                        if isinstance(c, dict) and c.get("type") == "text"), "")
-    return content if isinstance(content, str) else ""
+def _prompt(content) -> str:
+    """What the person typed, without what Claude Code or an editor put around it. For
+    a command such as /init, its name."""
+    parts = [content] if isinstance(content, str) else [
+        c.get("text") for c in content if isinstance(c, dict) and c.get("type") == "text"
+    ] if isinstance(content, list) else []
+    parts = [t.strip() for t in parts if isinstance(t, str) and t.strip()]
+    typed = next((t for t in parts if not t.startswith(("<", "Caveat:"))), "")
+    command = re.search(r"<command-name>\s*(/[^<\s]+)", "\n".join(parts))
+    return typed or (command[1] if command else "")
 
 
 def read_session(path: Path, slug: str) -> tuple[Session, str | None]:
     """A session's title and the folder it ran in."""
-    named = generated = summary = prompt = ""
+    named = generated = summary = prompt = command = ""
     cwd = first_cwd = None
     with open(path, "rb") as f:
         for line in f:
@@ -289,12 +332,14 @@ def read_session(path: Path, slug: str) -> tuple[Session, str | None]:
                     cwd = where
             if (not prompt and kind == "user" and not d.get("isMeta")
                     and isinstance(d.get("message"), dict)):
-                text = _text(d["message"].get("content")).strip()
-                if text and not text.startswith(("<", "Caveat:")):
+                text = _prompt(d["message"].get("content"))
+                if re.fullmatch(r"/[^/\s]+", text):       # better the first real sentence
+                    command = command or text
+                else:
                     prompt = text
     st = path.stat()
-    title = " ".join(str(named or generated or summary or prompt).split())[:160]
-    return (Session(path.stem, title or "Untitled session", st.st_mtime, st.st_size),
+    title = " ".join(str(named or generated or summary or prompt or command).split())[:160]
+    return (Session(path.stem, title or UNTITLED, st.st_mtime, st.st_size),
             cwd or first_cwd)
 
 
@@ -351,6 +396,234 @@ def find_projects(places: Places) -> list[Project]:
                   else "Folder unknown, sessions only")
         p.has_files = not p.note
     return sorted(found.values(), key=lambda p: (-p.modified, p.name.lower()))
+
+
+# --------------------------------------------------------------------------
+# The desktop app's list of sessions
+# --------------------------------------------------------------------------
+# The app does not look through ~/.claude/projects. It lists the small files
+# claude-code-sessions/<account>/<organization>/local_<id>.json in its own folder, each
+# pointing to a transcript, and reads them when it starts.
+def _desktop_lists(base: Path, kind="claude-code-sessions") -> list[Path]:
+    try:
+        return [f for f in (base / kind).glob("*/*") if f.is_dir()
+                and re.fullmatch(UUID, f.name) and re.fullmatch(UUID, f.parent.name)]
+    except OSError:
+        return []
+
+
+def _desktop_records(folder: Path) -> list[dict]:
+    return [r for r in map(read_json, sorted(folder.glob("local_*.json"))) if r]
+
+
+def _earlier_ids(record: dict) -> set[str]:
+    """Other transcripts of the same conversation, which the app does not list."""
+    prior = record.get("priorCliSessionIds")
+    ids = [*(prior if isinstance(prior, list) else ()), record.get("unarchivedCliSessionId")]
+    return {i for i in ids if isinstance(i, str) and i != record.get("cliSessionId")}
+
+
+def _deleted_ids(folder: Path) -> set[str]:
+    return {f.name[len("deleted_"):] for f in folder.glob("deleted_*")}
+
+
+def _ms(value) -> int:
+    """A time in milliseconds, or 0. One bad time can empty the app's whole list."""
+    usable = isinstance(value, (int, float)) and not isinstance(value, bool)
+    return int(value) if usable and 0 < value < 1e14 else 0
+
+
+def desktop_details(places: Places, ids: set[str]) -> dict[str, dict]:
+    """What the app knows about these sessions, whichever account they are under."""
+    out: dict[str, dict] = {}
+    hidden = set()
+    for folder in (f for base in places.desktop for f in _desktop_lists(base)):
+        hidden |= _deleted_ids(folder)
+        for r in _desktop_records(folder):
+            hidden |= _earlier_ids(r)
+            i = r.get("cliSessionId")
+            if isinstance(i, str) and i in ids and (
+                    i not in out or _ms(r.get("lastActivityAt")) > _ms(out[i].get("lastActivityAt"))):
+                out[i] = {k: r[k] for k in DESKTOP_KEYS if r.get(k) is not None}
+    return {**{i: {"hidden": True} for i in hidden & ids}, **out}
+
+
+def desktop_list(places: Places) -> Path | None:
+    """The folder the app reads for the account signed in to it here. None if that
+    cannot be told; a guess would never be shown."""
+    options = []
+    for base in places.desktop:
+        config = read_json(base / "config.json")
+        # Newer versions of the app say which organization is open, older ones do not.
+        account, organization = config.get("lastKnownAccountUuid"), config.get("lastActiveOrgUuid")
+        for f in _desktop_lists(base):
+            try:
+                used = max(x.stat().st_mtime for x in (f, *f.glob("local_*.json")))
+            except OSError:
+                continue
+            if not account or f.parent.name == account:
+                options.append((bool(account), False, used, f))
+        if all(isinstance(n, str) and re.fullmatch(UUID, n) for n in (account, organization)):
+            options.append((True, True, (base / "config.json").stat().st_mtime,
+                            base / "claude-code-sessions" / account / organization))
+    return max(options)[-1] if options else None
+
+
+def _deleted_in_app(transcript: Path) -> bool:
+    """The app leaves this beside the transcript of a session that was deleted in it."""
+    return read_json(transcript.with_suffix(".desktop-released.json")).get("reason") == "delete"
+
+
+def _start_of(transcript: Path) -> tuple[int, bool, bool]:
+    """When a session began, whether a program ran it (claude -p) and not a person, and
+    whether Claude ever answered."""
+    began, entry, answered = 0, None, False
+    with open(transcript, "rb") as f:
+        for line in f:
+            if not any(k in line for k in (b'"timestamp"', b'"entrypoint"', b'"assistant"')):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict):
+                continue
+            entry = entry or d.get("entrypoint")
+            answered = answered or d.get("type") == "assistant"
+            if not began and isinstance(d.get("timestamp"), str):
+                try:
+                    began = _ms(datetime.fromisoformat(
+                        d["timestamp"].replace("Z", "+00:00")).timestamp() * 1000)
+                except (ValueError, OverflowError, OSError):
+                    pass
+            if began and entry and answered:
+                break
+    return began, isinstance(entry, str) and entry.startswith("sdk-"), answered
+
+
+def list_here(places: Places, backup: Backup | None = None) -> Result:
+    """Adds every session on this computer to the desktop app's list and restores
+    nothing. A backup can still tell their titles and which were archived."""
+    res, here, moves = Result(), find_projects(places), []
+    if backup:
+        now = {s.id: p.path for p in here for s in p.sessions if p.path}
+        for p in backup.projects:
+            new = next((now[s.id] for s in p.sessions if s.id in now), None)
+            if p.path and new:
+                moves.append((p.path, new))
+    _list_in_desktop(places, [(p.path or "", p.slug, p.sessions) for p in here],
+                     backup.desktop if backup else {}, moves, res)
+    return res
+
+
+def _list_in_desktop(places, projects, details, moves, res):
+    """Adds sessions to the app's list. projects holds (folder, slug, sessions) as they
+    are here now, details what the app knew, and moves (old folder, new folder)."""
+    if not places.desktop:
+        if any(base.is_dir() for base in desktop_folders(places.home)):
+            res.desktop_note = (f"The Claude desktop app does not use {places.claude}, "
+                                "so its list was not changed.")
+        return
+    folder = desktop_list(places)
+    if not folder:
+        if any(base.is_dir() for base in places.desktop) or any(
+                not d.get("hidden") for d in details.values()):
+            res.desktop_note = ("The Claude desktop app does not list the sessions yet. Install it if "
+                                "you have not, sign in, start a session in Code and quit it. Then "
+                                "press Add the sessions already here.")
+        return
+    known, records = set(), {}
+    try:
+        known = _deleted_ids(folder)
+        for file in sorted(folder.glob("local_*.json")):
+            r = read_json(file)
+            known |= _earlier_ids(r)
+            if isinstance(r.get("cliSessionId"), str):
+                records[r["cliSessionId"]] = file, r
+    except OSError as e:
+        res.warnings.append(f"{folder}: {e.strerror}")
+        return
+    for cwd, slug, sessions in projects:
+        # The app finds the transcript through the folder, so the two must agree.
+        if not cwd or os.path.normcase(slugify(cwd)) != os.path.normcase(slug):
+            continue
+        for s in sessions:
+            was = details.get(s.id, {})
+            if s.id in known or was.get("hidden") or not re.fullmatch(r"[A-Za-z0-9_-]+", s.id):
+                continue
+            known.add(s.id)
+            try:
+                transcript = places.projects / slug / f"{s.id}.jsonl"
+                if not transcript.is_file():
+                    continue
+                if s.id in records:
+                    file, entry = records[s.id]
+                    entry = _follow(entry, cwd)
+                else:
+                    file, entry = _new_record(folder, s, was, cwd, transcript, moves)
+                if not entry:
+                    continue
+                write_atomic(file, json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+                             .encode("utf-8", "replace"))
+                if WINDOWS and "\\Packages\\PythonSoftwareFoundation" in os.path.realpath(file):
+                    file.unlink()             # Windows put it where only this Python sees it
+                    res.desktop_note = ("Python from the Microsoft Store cannot add sessions to the "
+                                        "Claude desktop app. Use Python from python.org.")
+                    return
+                res.listed += 1
+            except OSError as e:
+                res.warnings.append(f"{s.title}: not added to the desktop app, {e.strerror}")
+
+
+def _follow(record: dict, cwd: str) -> dict | None:
+    """The app's own record with its folder corrected, None if it needs no correction."""
+    was = record.get("cwd")
+    if not isinstance(was, str) or os.path.isdir(was) or not os.path.isdir(cwd) or any(
+            record.get(k) for k in ("sshConfig", "wslConfig", "worktreePath")):
+        return None
+    record = {**record, "cwd": cwd, "originCwd": cwd}
+    record.pop("transcriptUnavailable", None)
+    return record
+
+
+def _new_record(folder, s, was, cwd, transcript, moves) -> tuple[Path | None, dict | None]:
+    began, by_program, answered = _start_of(transcript)
+    empty = not answered and (s.title == UNTITLED or s.title.startswith("/"))
+    if not was and (by_program or empty or _deleted_in_app(transcript)):
+        return None, None
+    # Its old name, because the app's record of git worktrees refers to it.
+    name = was.get("sessionId")
+    if not isinstance(name, str) or not re.fullmatch(r"local_[A-Za-z0-9-]+", name) \
+            or (folder / f"{name}.json").exists():
+        name = f"local_{s.id}"
+    file = folder / f"{name}.json"
+    if file.exists():
+        return None, None
+    active = _ms(was.get("lastActivityAt")) or _ms(transcript.stat().st_mtime * 1000) \
+        or _ms(time.time() * 1000)
+    words = {k: was[k] for k in ("title", "titleSource", "model", "effort")
+             if isinstance(was.get(k), str) and was[k]}
+    return file, {
+        "sessionId": name, "cliSessionId": s.id, "cwd": cwd,
+        "originCwd": _moved(was.get("originCwd"), moves) or cwd,
+        "createdAt": min(_ms(was.get("createdAt")) or began or active, active),
+        "lastActivityAt": active, "lastFocusedAt": _ms(was.get("lastFocusedAt")) or active,
+        "title": s.title, "titleSource": "auto", **words,
+        "isArchived": was.get("isArchived") is True, "permissionMode": "default",
+        "remoteMcpServersConfig": [], "alwaysAllowedReasons": [], "sessionPermissionUpdates": []}
+
+
+def _moved(path, moves) -> str:
+    """Where a folder of the old computer is now, or an empty string."""
+    if not isinstance(path, str):
+        return ""
+    for old, new in sorted(moves, key=lambda m: -len(m[0])):
+        if is_windows_path(old) == is_windows_path(path):
+            try:
+                return str(Path(new).joinpath(*pure(path).relative_to(pure(old)).parts))
+            except ValueError:
+                continue
+    return ""
 
 
 # --------------------------------------------------------------------------
@@ -456,6 +729,8 @@ class Result:
     warnings: list[str] = field(default_factory=list)
     restored: list[tuple[str, str]] = field(default_factory=list)   # name, folder
     same_disk: bool = False
+    listed: int = 0                     # sessions added to the desktop app's list
+    desktop_note: str = ""              # what to do so that the app can list them
 
 
 def _zipinfo(item: Item) -> zipfile.ZipInfo:
@@ -580,7 +855,8 @@ def back_up(places: Places, projects: list[Project], dest: Path, *, code=True,
     manifest = dict(format=FORMAT, version=VERSION, created=time.time(),
                     host=socket.gethostname(), system=platform.system(),
                     home=str(places.home), projects=records, settings=settings,
-                    mcpServers=servers)
+                    mcpServers=servers,
+                    desktop=desktop_details(places, {s.id for p in projects for s in p.sessions}))
     data = json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8", "replace")
     items.append(Item(None, "manifest.json", len(data), time.time(), 0o600, data=data))
 
@@ -680,6 +956,7 @@ class Backup:
     projects: list[Project]
     has_settings: bool
     servers: dict
+    desktop: dict = field(default_factory=dict)     # session id to what the app knew of it
 
 
 def open_backup(file: Path) -> Backup:
@@ -701,7 +978,8 @@ def open_backup(file: Path) -> Backup:
                 code_prefix=r["code"], settings=r["settings"]))
         projects.sort(key=lambda p: (-p.modified, p.name.lower()))
         return Backup(Path(file), m["created"], m["host"], m["system"], m["home"],
-                      projects, bool(m["settings"]), m.get("mcpServers") or {})
+                      projects, bool(m["settings"]), m.get("mcpServers") or {},
+                      {k: v for k, v in (m.get("desktop") or {}).items() if isinstance(v, dict)})
     except OSError as e:
         raise BackupError(f"Could not open {file}: {e.strerror or e}") from e
     except (KeyError, TypeError, ValueError, AttributeError, zipfile.BadZipFile) as e:
@@ -805,7 +1083,7 @@ def old_sessions(projects: list[Project], places: Places) -> int:
 
 
 def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=True,
-            settings=True, replace=False, keep_old_sessions=True,
+            settings=True, replace=False, keep_old_sessions=True, desktop=True,
             progress=lambda done, total, what: None, cancelled=lambda: False) -> Result:
     """Restores the projects in targets (slug to folder on this computer). Files that
     are already here stay, or with replace are first moved to a folder of their own."""
@@ -965,6 +1243,13 @@ def restore(places: Places, backup: Backup, targets: dict[str, str], *, code=Tru
     _merge_config(places, backup, chosen, targets, settings, res)
     if keep_old_sessions:
         _keep_sessions(places, res)
+    if desktop:
+        real = {p.slug: os.path.realpath(targets[p.slug]) if targets[p.slug] else ""
+                for p in chosen}
+        ids = {s.id for p in chosen for s in p.sessions}
+        _list_in_desktop(places, [(real[p.slug], new_slugs[p.slug], p.sessions) for p in chosen],
+                         {k: v for k, v in backup.desktop.items() if k in ids},
+                         [(p.path, real[p.slug]) for p in chosen if p.path and real[p.slug]], res)
     res.restored = [(p.name, os.path.realpath(targets[p.slug]) if targets[p.slug] else "")
                     for p in chosen]
     return res

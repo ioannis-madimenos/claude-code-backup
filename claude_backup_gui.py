@@ -529,6 +529,12 @@ class RestorePage(Page):
         self.keep = self.check("Keep old sessions", note="")
         self.keep_note = self.note("")
         self.keep_note.setContentsMargins(26, 0, 0, 4)
+        self.desktop = self.check("List them in the Claude desktop app")
+        self.add = QPushButton("Add the sessions already here")
+        self.add.setToolTip("Restores nothing. Only adds the sessions on this computer to the "
+                            "desktop app's list.")
+        self.add.clicked.connect(self.add_here)
+        self.options.addWidget(self.add, 0, Qt.AlignLeft)
         self.heading("Where the selected project goes")
         self.where = self.note("")
         self.move_ = QPushButton("Change folder")
@@ -635,12 +641,33 @@ class RestorePage(Page):
                 self, cb.APP, "Claude Code is open. Close it first, or it may overwrite "
                 "the restored settings.\n\nRestore anyway?") != QMessageBox.Yes:
             return
+        if self.desktop.isChecked() and not self.app_closed("Restore"):
+            return
         targets = {p.slug: self.targets[p.slug] for p in self.picked()}
         kw = dict(code=self.code.isChecked(), settings=self.settings.isChecked(),
-                  replace=self.swap.isChecked(), keep_old_sessions=self.keep.isChecked())
+                  replace=self.swap.isChecked(), keep_old_sessions=self.keep.isChecked(),
+                  desktop=self.desktop.isChecked())
         self.window_.run("Restoring", lambda job: cb.restore(
             places, b, targets, progress=job.report, cancelled=lambda: job.stop, **kw),
             self.finished)
+
+    def app_closed(self, action):
+        return not cb.desktop_running(self.window_.places) or QMessageBox.question(
+            self, cb.APP, "The Claude desktop app is open. Quit it first: closing its window can "
+            "leave it running in the background. It only finds the sessions when it starts."
+            f"\n\n{action} anyway?") == QMessageBox.Yes
+
+    def add_here(self):
+        places, b = self.window_.places, self.backup
+        if self.app_closed("Add them"):
+            self.window_.run("Adding sessions", lambda job: cb.list_here(places, b), self.added)
+
+    def added(self, r: cb.Result):
+        self.window_.result(
+            f"{count(r.listed, 'session')} added to the Claude desktop app",
+            r.desktop_note or ("Open the app to see them." if r.listed else
+                               "It already lists the sessions on this computer."),
+            r.warnings, "not added", [], bad=not r.listed and bool(r.desktop_note))
 
     def finished(self, r: cb.Result):
         parts = [f"{count(r.files, 'file')} restored"]
@@ -655,6 +682,11 @@ class RestorePage(Page):
             actions.append(("Show replaced files", lambda: QDesktopServices.openUrl(
                 QUrl.fromLocalFile(str(r.replaced_dir)))))
         text = ", ".join(parts) + "."
+        if r.listed:
+            text += (f"\n{count(r.listed, 'session')} added to the Claude desktop app. "
+                     "Quit it and open it again to see them.")
+        if r.desktop_note:
+            text += "\n" + r.desktop_note
         first = next(((n, f) for n, f in r.restored if f and os.path.isdir(f)), None)
         if first:
             quote = (lambda s: f'"{s}"') if os.name == "nt" else shlex.quote
